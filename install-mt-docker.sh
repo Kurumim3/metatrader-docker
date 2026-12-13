@@ -210,6 +210,11 @@ Comandos:
   status      status e diagnóstico
   backup      backup agora
   idioma      trocar o idioma
+  warp        gerenciar Cloudflare WARP
+  terminal-add mt4|mt5 [id]   adicionar instância de terminal
+  terminal-remove <id>        remover instância de terminal
+  terminal-list               listar terminais
+  terminal-clean <id> [...]   limpar EAs/indicadores/sets
 
 Depois da primeira execução, o atalho  sudo mt-menu  fica disponível.
 EOF
@@ -226,6 +231,11 @@ Commands:
   status      status and diagnostics
   backup      backup now
   language    change the language
+  warp        manage Cloudflare WARP
+  terminal-add mt4|mt5 [id]   add a terminal instance
+  terminal-remove <id>        remove a terminal instance
+  terminal-list               list terminals
+  terminal-clean <id> [...]   clean EAs/indicators/sets
 
 After the first run, the shortcut  sudo mt-menu  becomes available.
 EOF
@@ -411,7 +421,7 @@ server_ip() {
 env_get() { # env_get KEY  (strips optional CRLF / quotes)
   [[ -f "$ENV_FILE" ]] || return 0
   local val
-  val="$(grep -E "^$1=" "$ENV_FILE" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '\r' | sed -e 's/^"//' -e 's/"$//')"
+  val="$(grep -E "^$1=" "$ENV_FILE" 2>/dev/null | head -1 | cut -d= -f2- | tr -d '\r' | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")"
   printf '%s' "$val"
 }
 
@@ -735,6 +745,16 @@ ativar_warp_total() {
   warn "$(T "uses ~100–250 MB RAM, and MT4/MT5 + noVNC restart. Check your broker's terms before running live accounts." "usa ~100–250 MB de RAM e o MT4/MT5 + noVNC reiniciam. Confira as regras da sua corretora antes de usar contas reais.")"
   confirm "$(T "Enable full WARP mode?" "Ativar o modo WARP total?")" || { info "$(T "cancelled" "cancelado")"; return 0; }
 
+  # SOCKS WARP (cloudflare-warp) + full mode = duplicate RAM (~100–250 MB each)
+  if warp_running; then
+    warn "$(T "The SOCKS WARP container (cloudflare-warp) is still running and would use extra RAM alongside full mode." "O container WARP SOCKS (cloudflare-warp) ainda está rodando e consumiria RAM extra junto com o modo total.")"
+    if confirm "$(T "Stop the SOCKS WARP container now?" "Parar o container WARP SOCKS agora?")"; then
+      parar_warp
+    else
+      warn "$(T "Leaving SOCKS WARP running (duplicate RAM usage)." "Mantendo o WARP SOCKS rodando (consumo duplicado de RAM).")"
+    fi
+  fi
+
   # o proxy SOCKS no registro do Wine não é alcançável pela nova rede: remove antes de trocar
   if container_running; then configurar_wine_proxy 0 >/dev/null 2>&1 || true; fi
 
@@ -780,7 +800,7 @@ desativar_warp_total() {
 }
 
 # State of one terminal for the dashboard
-term_state() { # term_state mt4|mt5
+term_state() { # term_state <id>
   local id="$1" marker="$APP_DIR/data/prefix-${1}/.mt_exe_path"
   if [[ ! -s "$marker" ]]; then
     badge off "${id^^} $(T "not installed" "não instalado")"; return
@@ -816,7 +836,12 @@ painel() {
   mem="$(awk '/^MemTotal:/{t=$2}/^MemAvailable:/{a=$2}END{printf "%d/%d MB", a/1024, t/1024}' /proc/meminfo) $(T "free" "livres")"
   echo "  $d    $c    ${C_DIM}RAM $mem${C_RESET}"
   if [[ -f "$COMPOSE_FILE" ]]; then
-    echo "  $(term_state mt4)    $(term_state mt5)"
+    local line="" p id
+    while IFS= read -r -d '' p; do
+      id="${p##*/prefix-}"
+      line+="  $(term_state "$id")"
+    done < <(find "$APP_DIR/data" -maxdepth 1 -type d -name 'prefix-*' -print0 2>/dev/null | sort -z)
+    [[ -n "$line" ]] && echo "$line"
   fi
 }
 
@@ -1036,6 +1061,8 @@ services:
       - ./data/prefix-mt5:/home/mt/prefix/mt5
       - ./data/logs:/home/mt/logs
       - ./data/installers:/home/mt/installers:ro
+      - ./docker/supervisord.conf:/etc/supervisor/mt.conf:ro
+      - ./docker/lib/common.sh:/opt/mt/lib/common.sh:ro
 
     # /tmp in RAM (tmpfs): /tmp/vnc.pass (VNC password) is never written to disk.
     # Also holds supervisor.sock and the temporary installer; counts toward mem_limit only while used.
@@ -1115,16 +1142,17 @@ mem_limit_mb() {
 
 load_terminal() {
   local default_deps="corefonts vcrun2019 winhttp gdiplus msxml6"
-  case "${1:-}" in
-    mt4)
-      MT_ID=mt4; MT_NAME="MetaTrader 4"; MT_ARCH="${MT4_ARCH:-win64}"; MT_EXE_NAME="terminal.exe"
+  local id="${1:-}"
+  case "$id" in
+    mt4|mt4[a-z0-9]*)
+      MT_ID="$id"; MT_NAME="MetaTrader 4"; MT_ARCH="${MT4_ARCH:-win64}"; MT_EXE_NAME="terminal.exe"
       # The current mt4setup.exe installs MT5; the real MT4 installer is mt4oldsetup.exe
       # (the same one MetaQuotes' own mt4ubuntu.sh downloads). A broker installer placed
       # in /home/mt/installers/ still takes priority (see --installer / host menu).
       MT_URL="https://download.mql5.com/cdn/web/metaquotes.software.corp/mt4/mt4oldsetup.exe"
       MT_DEPS="${EA_DEPS_MT4:-$default_deps}" ;;
-    mt5)
-      MT_ID=mt5; MT_NAME="MetaTrader 5"; MT_ARCH="win64"; MT_EXE_NAME="terminal64.exe"
+    mt5|mt5[a-z0-9]*)
+      MT_ID="$id"; MT_NAME="MetaTrader 5"; MT_ARCH="win64"; MT_EXE_NAME="terminal64.exe"
       MT_URL="https://download.mql5.com/cdn/web/metaquotes.software.corp/mt5/mt5setup.exe"
       MT_DEPS="${EA_DEPS_MT5:-$default_deps}" ;;
     *) die lib "$(L "invalid terminal: '${1:-}'" "terminal inválido: '${1:-}'")" ;;
@@ -1165,7 +1193,8 @@ COMP="entrypoint"
 
 log INFO "$COMP" "$(L "starting (uid=$(id -u))" "iniciando (uid=$(id -u))")"
 
-for d in /home/mt/prefix/mt4 /home/mt/prefix/mt5 /home/mt/logs; do
+for d in /home/mt/logs /home/mt/prefix/*; do
+  [[ -d "$d" ]] || continue
   [[ -w "$d" ]] || die "$COMP" "$(L \
     "no write permission on $d. On the host run: chown -R 1000:1000 <APP_DIR>/data" \
     "sem permissão de escrita em $d. No host: chown -R 1000:1000 <APP_DIR>/data")"
@@ -1642,7 +1671,7 @@ if (( SWAP_ALLOW == 0 )); then
 fi
 MEMSWAP_MB=$(( MEM_MB + SWAP_ALLOW ))
 SHM=$(( TOTAL_MB <= 2048 ? 128 : 512 ))
-CPUS="$(awk -v n="$CORES" 'BEGIN{ if (n<=1) print "1.0"; else printf "%.1f", n-0.5 }')"
+CPUS="$(LC_ALL=C awk -v n="$CORES" 'BEGIN{ if (n<=1) print "1.0"; else printf "%.1f", n-0.5 }')"
 
 mkdir -p "$APP_DIR"/data/{prefix-mt4,prefix-mt5,logs,installers}
 chown -R 1000:1000 "$APP_DIR/data"
@@ -1652,7 +1681,7 @@ chmod 755 "$APP_DIR"/scripts/*.sh
 
 touch "$ENV_FILE"; chmod 600 "$ENV_FILE"
 
-get_kv()     { grep -E "^$1=" "$ENV_FILE" | head -n1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//' || true; }
+get_kv()     { grep -E "^$1=" "$ENV_FILE" | head -n1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//" || true; }
 set_kv()     { if grep -qE "^$1=" "$ENV_FILE"; then sed -i "s|^$1=.*|$1=$2|" "$ENV_FILE"; else echo "$1=$2" >> "$ENV_FILE"; fi; }
 default_kv() { grep -qE "^$1=" "$ENV_FILE" || echo "$1=$2" >> "$ENV_FILE"; }
 
@@ -1732,7 +1761,9 @@ if (( FREE < NEED + 128 )); then
 fi
 
 TARGETS=()
-for p in prefix-mt4 prefix-mt5; do
+for pdir in data/prefix-*; do
+  [[ -d "$pdir" ]] || continue
+  p="${pdir#data/}"
   [[ -d "data/$p/drive_c" ]] || continue
   TARGETS+=("$p/drive_c")
   for extra in system.reg user.reg userdef.reg .mt_exe_path .mt_prefix_ready .deps dosdevices; do
@@ -1805,7 +1836,8 @@ env -u TZ docker compose "${CARGS[@]}" build --pull
 env -u TZ docker compose "${CARGS[@]}" up -d
 
 # Wait up to 3 minutes for the service healthcheck; fail visibly if it never recovers.
-CN="mt"
+CN="$(grep -E '^CONTAINER_NAME=' .env 2>/dev/null | head -1 | cut -d= -f2- | tr -d '\r' | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")"
+CN="${CN:-mt}"
 for i in $(seq 1 36); do
   CID="$(docker compose "${CARGS[@]}" ps -q "$CN" 2>/dev/null || true)"
   if [[ -z "$CID" ]]; then sleep 5; continue; fi
@@ -1836,9 +1868,12 @@ EOF
 # Instala o atalho "mt-menu" (cópia deste script em $APP_DIR/scripts)
 instalar_atalho() {
   local alvo="$APP_DIR/scripts/mt-menu.sh"
+  mkdir -p "$APP_DIR/scripts" 2>/dev/null || true
   if [[ "$SELF" != "$alvo" ]]; then
     cp -f "$SELF" "$alvo" 2>/dev/null && chmod 755 "$alvo" || return 0
   fi
+  # Multi-terminal helpers are embedded in this script (ensure_terminal_scripts)
+  ensure_terminal_scripts 2>/dev/null || true
   printf '#!/usr/bin/env bash\nexec bash %q "$@"\n' "$alvo" > "$MENU_BIN" 2>/dev/null \
     && chmod 755 "$MENU_BIN" 2>/dev/null || true
 }
@@ -1904,7 +1939,7 @@ etapa_instalar_base() {
   echo
   cd "$APP_DIR" || return 1
   run_spin "$(T "Building the Docker image (5–15 min the first time)" "Construindo imagem Docker (5–15 min na 1ª vez)")" "$APP_DIR/data/logs/host-build.log" \
-    timeout 1800 env -u TZ docker compose --progress plain -f "$COMPOSE_FILE" build || return 1
+    bash -c "cd \"$APP_DIR\" && timeout 1800 env -u TZ docker compose --progress plain -f \"$COMPOSE_FILE\" build" || return 1
   if ! dc up -d >"$APP_DIR/data/logs/host-up.log" 2>&1; then
     err "$(T "docker compose up failed:" "docker compose up falhou:")"
     tail -n 10 "$APP_DIR/data/logs/host-up.log" | sed 's/^/      /' >&2
@@ -2017,7 +2052,7 @@ instalar_terminal() { # instalar_terminal mt4|mt5 [--keep-stopped]
         args+=(--installer "/home/mt/installers/${id}setup.exe")
         rc=0
         run_spin "$(T "Installing ${id^^} (via WARP)" "Instalando ${id^^} (via WARP)")" "$log" \
-          dc exec -T mt mt-install "$id" "${args[@]}" || rc=$?
+          dc exec -T mt mt-install "$id" ${args[@]+"${args[@]}"} || rc=$?
         if (( rc != 0 )); then
           dc exec -T mt bash -c 'f=/tmp/mt-install.running; [[ -f "$f" ]] && { kill "$(cat "$f")" 2>/dev/null || true; rm -f "$f"; }' >/dev/null 2>&1 || true
         fi
@@ -2273,7 +2308,7 @@ etapa_instalar_robos() {
   local -a sets=()
   while IFS= read -r -d '' f; do sets+=("$f"); done \
     < <(find "$ROBOS_DIR/sets" -maxdepth 1 -type f -iname '*.set' -print0 2>/dev/null | sort -z)
-  for f in ${sets[@]+"${sets[@]}"}; do
+  for f in "${sets[@]+"${sets[@]}"}"; do
     base="$(basename "$f")"
     total=$((total + 1))
     alvo=""
@@ -2383,6 +2418,19 @@ etapa_status() {
   mostrar_acesso
 }
 
+
+# Run dc and, on failure, print the last lines of its output (for Operation / Maintenance menus).
+_dc_show() {
+  local out rc=0
+  out="$(dc "$@" 2>&1)" || rc=$?
+  if (( rc != 0 )); then
+    err "$(T "failed (exit $rc)" "falhou (código $rc)")"
+    printf '%s\n' "$out" | tail -n 20 | sed 's/^/    /' >&2
+    return "$rc"
+  fi
+  return 0
+}
+
 # -----------------------------------------------------------------------------
 # Step 5 — Operation / Etapa 5 — Operação
 # -----------------------------------------------------------------------------
@@ -2404,9 +2452,9 @@ etapa_operacao() {
     (( rc == 1 )) && return
     (( rc == 2 )) && continue
     case "$op" in
-      1) confirm "$(T "Restart the whole container?" "Reiniciar o container inteiro?")" && { dc restart >/dev/null 2>&1 && ok "$(T "container restarted" "container reiniciado")" || err "$(T "failed" "falhou")"; } ;;
-      2) confirm "$(T "Stop the container (the terminals close)?" "Parar o container (os terminais fecham)?")" && { dc stop >/dev/null 2>&1 && ok "$(T "container stopped" "container parado")" || err "$(T "failed" "falhou")"; } ;;
-      3) dc up -d >/dev/null 2>&1 && ok "$(T "container started" "container iniciado")" || err "$(T "failed" "falhou")" ;;
+      1) confirm "$(T "Restart the whole container?" "Reiniciar o container inteiro?")" && { _dc_show restart && ok "$(T "container restarted" "container reiniciado")" || true; } ;;
+      2) confirm "$(T "Stop the container (the terminals close)?" "Parar o container (os terminais fecham)?")" && { _dc_show stop && ok "$(T "container stopped" "container parado")" || true; } ;;
+      3) _dc_show up -d && ok "$(T "container started" "container iniciado")" || true ;;
       4) dc exec -T mt mt-sv restart mt4 2>&1 | sed 's/^/  /' ;;
       5) dc exec -T mt mt-sv restart mt5 2>&1 | sed 's/^/  /' ;;
       6) dc exec -T mt mt-sv stop mt4 2>&1 | sed 's/^/  /' ;;
@@ -2451,6 +2499,14 @@ restaurar_backup() {
   tmp="$(mktemp -d "$APP_DIR/data/.restore.XXXXXX")" || return 1
   rollback="$tmp/rollback"
   mkdir -p "$rollback"
+  if [[ -s "$b.sha256" ]]; then
+    if ! (cd "$(dirname "$b")" && sha256sum -c "$(basename "$b").sha256") >/dev/null 2>&1; then
+      rm -rf -- "$tmp"; err "$(T "backup checksum failed; nothing was changed" "checksum do backup falhou; nada foi alterado")"; return 1
+    fi
+    ok "$(T "checksum OK" "checksum OK")"
+  else
+    warn "$(T "no .sha256 alongside the backup; continuing with archive checks only" "sem .sha256 ao lado do backup; seguindo só com checagens do arquivo")"
+  fi
   if ! gzip -t "$b" || ! tar -tzf "$b" >/dev/null; then
     rm -rf -- "$tmp"; err "$(T "backup is corrupt; nothing was changed" "backup corrompido; nada foi alterado")"; return 1
   fi
@@ -2459,7 +2515,7 @@ restaurar_backup() {
     [[ "$member" != /* && "/$member/" != *"/../"* ]] || { rc=1; break; }
     rel="${member#./}"
     case "$rel" in
-      prefix-mt4|prefix-mt4/*|prefix-mt5|prefix-mt5/*) ;;
+      prefix-mt*|prefix-mt*/*) ;;
       *) rc=1; break ;;
     esac
   done < <(tar -tzf "$b")
@@ -2468,8 +2524,9 @@ restaurar_backup() {
   fi
   # Snapshot every target entry that this archive will replace, so a failed copy can roll back.
   local targets=() item prefix
-  for prefix in prefix-mt4 prefix-mt5; do
-    [[ -d "$tmp/$prefix" ]] || continue
+  for prefix_path in "$tmp"/prefix-*; do
+    [[ -d "$prefix_path" ]] || continue
+    prefix="${prefix_path#$tmp/}"
     for item in drive_c system.reg user.reg userdef.reg .mt_exe_path .mt_prefix_ready .deps dosdevices; do
       if [[ -e "$tmp/$prefix/$item" || -L "$tmp/$prefix/$item" ]]; then
         targets+=("$prefix/$item")
@@ -2500,8 +2557,11 @@ restaurar_backup() {
     return 1
   fi
   rm -rf -- "$tmp"
-  chown -R 1000:1000 "$APP_DIR/data/prefix-mt4" "$APP_DIR/data/prefix-mt5" 2>/dev/null || true
-  chmod 700 "$APP_DIR/data/prefix-mt4" "$APP_DIR/data/prefix-mt5" 2>/dev/null || true
+  for _p in "$APP_DIR"/data/prefix-*; do
+    [[ -d "$_p" ]] || continue
+    chown -R 1000:1000 "$_p" 2>/dev/null || true
+    chmod 700 "$_p" 2>/dev/null || true
+  done
   if dc up -d >/dev/null 2>&1; then ok "$(T "Backup restored and container started" "Backup restaurado e container iniciado")"; else err "$(T "backup restored but container failed to start; inspect docker compose logs" "backup restaurado, mas container não iniciou; verifique docker compose logs")"; return 1; fi
 }
 
@@ -2527,7 +2587,7 @@ apagar_backups() {
     warn "$(T "This will permanently delete ALL ${#bks[@]} backup(s)." "Isso vai apagar DEFINITIVAMENTE todos os ${#bks[@]} backup(s).")"
     confirm "$(T "Confirm delete ALL?" "Confirmar apagar TODOS?")" || { info "$(T "cancelled" "cancelado")"; return 0; }
     for b in "${bks[@]}"; do
-      rm -f -- "$b" && ok "$(T "removed" "removido"): $(basename "$b")" || err "$(T "failed" "falhou"): $b"
+      rm -f -- "$b" "$b.sha256" && ok "$(T "removed" "removido"): $(basename "$b")" || err "$(T "failed" "falhou"): $b"
     done
     return 0
   fi
@@ -2537,7 +2597,7 @@ apagar_backups() {
   fi
   b="${bks[n-1]}"
   confirm "$(T "Delete $(basename "$b")?" "Apagar $(basename "$b")?")" || { info "$(T "cancelled" "cancelado")"; return 0; }
-  rm -f -- "$b" && ok "$(T "removed" "removido"): $(basename "$b")" || err "$(T "failed" "falhou"): $b"
+  rm -f -- "$b" "$b.sha256" && ok "$(T "removed" "removido"): $(basename "$b")" || err "$(T "failed" "falhou"): $b"
 }
 
 trocar_senha_vnc() {
@@ -2627,7 +2687,7 @@ etapa_manutencao() {
       5) dc logs -f --tail 50 mt ;;
       6) docker stats "$(container_name)" ;;
       7) trocar_senha_vnc ;;
-      8) escolher_tz && confirm "$(T "Restart the container to apply the new timezone?" "Reiniciar o container para aplicar o novo fuso?")" && dc up -d --force-recreate >/dev/null 2>&1 && ok "$(T "applied" "aplicado")" ;;
+      8) escolher_tz && confirm "$(T "Restart the container to apply the new timezone?" "Reiniciar o container para aplicar o novo fuso?")" && { _dc_show up -d --force-recreate && ok "$(T "applied" "aplicado")" || true; } ;;
       9) etapa_warp ;;
       u) desinstalar; [[ -d "$APP_DIR" ]] || return ;;
       0) return ;;
@@ -2674,7 +2734,10 @@ etapa_warp() {
          [[ -n "$id" ]] && download_via_warp "$(url_instalador "$id")" "$APP_DIR/data/installers/${id}setup.exe" ;;
       5) ativar_warp_total ;;
       6) desativar_warp_total ;;
-      7) if container_running; then
+      7) if ! warp_full_ativo; then
+           warn "$(T "Full WARP mode is NOT active — the MT container uses the VPS IP (not Cloudflare WARP)." "O modo WARP total NÃO está ativo — o container MT usa o IP da VPS (não a Cloudflare WARP).")"
+           info "$(T "Enable it with option 5 if you want all MT traffic through WARP." "Ative na opção 5 se quiser que todo o tráfego do MT saia pela WARP.")"
+         elif container_running; then
            if warp_full_testar; then ok "$(T "MT exits through WARP" "O MT sai pela WARP")"; else warn "$(T "MT is NOT exiting through WARP (warp=off or no answer)" "O MT NÃO está saindo pela WARP (warp=off ou sem resposta)")"; fi
          else
            warn "$(T "The MT container is not running. Current state:" "O container MT não está rodando. Estado atual:")"
@@ -2717,6 +2780,722 @@ etapa_guiada() {
   ok "${C_BOLD}$(T "All done." "Tudo pronto.")${C_RESET} $(T "Use" "Use") ${C_CYAN}sudo mt-menu${C_RESET} $(T "whenever you want to come back." "quando quiser voltar.")"
 }
 
+
+# -----------------------------------------------------------------------------
+# Embedded multi-terminal helpers (written to $APP_DIR/scripts on demand)
+# -----------------------------------------------------------------------------
+ensure_terminal_scripts() {
+  mkdir -p "$APP_DIR/scripts" 2>/dev/null || true
+  # Always refresh embedded helpers so menu updates ship without manual copy.
+
+  # --- terminal-add.sh ---
+  base64 -d > "$APP_DIR/scripts/terminal-add.sh" <<'B64_terminal_add_sh'
+IyEvdXNyL2Jpbi9lbnYgYmFzaAojIHRlcm1pbmFsLWFkZC5zaCDigJQgY3JlYXRlIGEgbmV3IE1U
+NC9NVDUgdGVybWluYWwgaW5zdGFuY2UgKGR5bmFtaWMpCiMgVXNhZ2U6IHRlcm1pbmFsLWFkZC5z
+aCA8dGlwbz4gW2lkXQojICAgdGlwbyDiiIgge210NCwgbXQ1fQojICAgaWQgb3B0aW9uYWw7IGlm
+IG9taXR0ZWQgZ2VuZXJhdGVzIG5leHQgYXZhaWxhYmxlIChtdDVjLCBtdDRiLCDigKYpCiMgICBW
+YWxpZCBpZDogXm10WzQ1XVthLXowLTldezAsM30kCnNldCAtZXVvIHBpcGVmYWlsCgpBUFBfRElS
+PSIke0FQUF9ESVI6LS9vcHQvbXQtZG9ja2VyfSIKQ09NUE9TRV9GSUxFPSIkQVBQX0RJUi9kb2Nr
+ZXItY29tcG9zZS55bWwiClNVUEVSVklTT1JfQ09ORj0iJEFQUF9ESVIvZG9ja2VyL3N1cGVydmlz
+b3JkLmNvbmYiCkNPTU1PTl9TSD0iJEFQUF9ESVIvZG9ja2VyL2xpYi9jb21tb24uc2giCkVOVl9G
+SUxFPSIkQVBQX0RJUi8uZW52IgoKTEFOR19VST0iZW4iCltbIC1yICIkQVBQX0RJUi8ubGFuZyIg
+XV0gJiYgTEFOR19VST0iJCg8IiRBUFBfRElSLy5sYW5nIikiCltbICIkTEFOR19VSSIgPT0gInB0
+IiBdXSB8fCBMQU5HX1VJPSJlbiIKTCgpIHsgaWYgW1sgIiRMQU5HX1VJIiA9PSAicHQiIF1dOyB0
+aGVuIHByaW50ZiAnJXMnICIkMiI7IGVsc2UgcHJpbnRmICclcycgIiQxIjsgZmk7IH0KCmxvZygp
+IHsgZWNobyAiJChkYXRlICcrJVktJW0tJWRUJUg6JU06JVMleicpIFskMV0gW3Rlcm1pbmFsLWFk
+ZF0gJHsqOjJ9IjsgfQpkaWUoKSB7IGxvZyBFUlJPUiAiJCoiOyBleGl0IDE7IH0Kd2FybigpIHsg
+bG9nIFdBUk4gIiQqIjsgfQpvaygpIHsgbG9nIElORk8gIiQqIjsgfQoKW1sgJEVVSUQgLWVxIDAg
+XV0gfHwgZGllICIkKEwgInJ1biBhcyByb290IiAiZXhlY3V0ZSBjb21vIHJvb3QiKSIKY29tbWFu
+ZCAtdiBkb2NrZXIgPi9kZXYvbnVsbCAyPiYxIHx8IGRpZSAiJChMICJEb2NrZXIgbWlzc2luZyIg
+IkRvY2tlciBhdXNlbnRlIikiCltbIC1mICIkQ09NUE9TRV9GSUxFIiBdXSB8fCBkaWUgIiQoTCAi
+YmFzZSBub3QgaW5zdGFsbGVkICgkQ09NUE9TRV9GSUxFIG1pc3NpbmcpIiAiYmFzZSBuw6NvIGlu
+c3RhbGFkYSAoJENPTVBPU0VfRklMRSBhdXNlbnRlKSIpIgpbWyAtZiAiJFNVUEVSVklTT1JfQ09O
+RiIgXV0gfHwgZGllICIkKEwgInN1cGVydmlzb3JkLmNvbmYgbWlzc2luZyIgInN1cGVydmlzb3Jk
+LmNvbmYgYXVzZW50ZSIpIgpbWyAtZiAiJENPTU1PTl9TSCIgXV0gfHwgZGllICIkKEwgImNvbW1v
+bi5zaCBtaXNzaW5nIiAiY29tbW9uLnNoIGF1c2VudGUiKSIKClRJUE89IiR7MTotfSIKW1sgIiRU
+SVBPIiA9PSAibXQ0IiB8fCAiJFRJUE8iID09ICJtdDUiIF1dIHx8IGRpZSAiJChMICJ1c2FnZTog
+dGVybWluYWwtYWRkIG10NHxtdDUgW2lkXSIgInVzbzogdGVybWluYWwtYWRkIG10NHxtdDUgW2lk
+XSIpIgpSRVFfSUQ9IiR7MjotfSIKCmNvbnRhaW5lcl9uYW1lKCkgewogIGxvY2FsIG49IiIKICBb
+WyAtZiAiJEVOVl9GSUxFIiBdXSAmJiBuPSIkKGdyZXAgLUUgJ15DT05UQUlORVJfTkFNRT0nICIk
+RU5WX0ZJTEUiIDI+L2Rldi9udWxsIHwgaGVhZCAtMSB8IGN1dCAtZD0gLWYyLSB8IHRyIC1kICdc
+ciInKSIKICBwcmludGYgJyVzJyAiJHtuOi1tdH0iCn0KZGMoKSB7IGVudiAtdSBUWiBkb2NrZXIg
+Y29tcG9zZSAtZiAiJENPTVBPU0VfRklMRSIgIiRAIjsgfQpjb250YWluZXJfcnVubmluZygpIHsK
+ICBbWyAiJChkb2NrZXIgaW5zcGVjdCAtZiAne3suU3RhdGUuUnVubmluZ319JyAiJChjb250YWlu
+ZXJfbmFtZSkiIDI+L2Rldi9udWxsKSIgPT0gInRydWUiIF1dCn0KCiMgLS0tIFZhbGlkYXRlIGNv
+bW1vbi5zaCBzdXBwb3J0cyBkeW5hbWljIGlkcyAtLS0KaWYgISBncmVwIC1xRSAnbXRbNDVdXFth
+LXowLTlcXScgIiRDT01NT05fU0giIDI+L2Rldi9udWxsOyB0aGVuCiAgIyBQYXRjaCBsb2FkX3Rl
+cm1pbmFsIHRvIGFjY2VwdCBtdDQqIC8gbXQ1KiBwYXR0ZXJucyBpZiBzdGlsbCB0aGUgb2xkIGZp
+eGVkIGNhc2UKICBpZiBncmVwIC1xICdjYXNlICIkezE6LX0iIGluJyAiJENPTU1PTl9TSCI7IHRo
+ZW4KICAgIGxvZyBJTkZPICIkKEwgInVwZGF0aW5nIGNvbW1vbi5zaCBmb3IgZHluYW1pYyB0ZXJt
+aW5hbCBpZHMiICJhdHVhbGl6YW5kbyBjb21tb24uc2ggcGFyYSBpZHMgZGluw6JtaWNvcyIpIgog
+ICAgY3AgLWEgIiRDT01NT05fU0giICIkQ09NTU9OX1NILmJhay4kKGRhdGUgKyVZJW0lZCVIJU0l
+UykiCiAgICBweXRob24zIC0gIiRDT01NT05fU0giIDw8J1BZJwppbXBvcnQgcmUsIHN5cwpwYXRo
+ID0gc3lzLmFyZ3ZbMV0Kc3JjID0gb3BlbihwYXRoKS5yZWFkKCkKIyBSZXBsYWNlIHRoZSBmaXhl
+ZCBtdDR8bXQ1IGNhc2Ugd2l0aCBwYXR0ZXJuIG1hdGNoaW5nCm9sZCA9IHJlLnNlYXJjaCgKICAg
+IHInbG9hZF90ZXJtaW5hbFwoXCkgXHsuKj9NVF9NQVJLRVI9IlwkV0lORVBSRUZJWC9cLm10X2V4
+ZV9wYXRoIlxuXH0nLAogICAgc3JjLCByZS5TKQppZiBub3Qgb2xkOgogICAgc3lzLmV4aXQoMCkK
+bmV3ID0gcicnJ2xvYWRfdGVybWluYWwoKSB7CiAgbG9jYWwgZGVmYXVsdF9kZXBzPSJjb3JlZm9u
+dHMgdmNydW4yMDE5IHdpbmh0dHAgZ2RpcGx1cyBtc3htbDYiCiAgbG9jYWwgaWQ9IiR7MTotfSIK
+ICBjYXNlICIkaWQiIGluCiAgICBtdDR8bXQ0W2EtejAtOV0qKQogICAgICBNVF9JRD0iJGlkIjsg
+TVRfTkFNRT0iTWV0YVRyYWRlciA0IjsgTVRfQVJDSD0iJHtNVDRfQVJDSDotd2luNjR9IjsgTVRf
+RVhFX05BTUU9InRlcm1pbmFsLmV4ZSIKICAgICAgTVRfVVJMPSJodHRwczovL2Rvd25sb2FkLm1x
+bDUuY29tL2Nkbi93ZWIvbWV0YXF1b3Rlcy5zb2Z0d2FyZS5jb3JwL210NC9tdDRvbGRzZXR1cC5l
+eGUiCiAgICAgIE1UX0RFUFM9IiR7RUFfREVQU19NVDQ6LSRkZWZhdWx0X2RlcHN9IiA7OwogICAg
+bXQ1fG10NVthLXowLTldKikKICAgICAgTVRfSUQ9IiRpZCI7IE1UX05BTUU9Ik1ldGFUcmFkZXIg
+NSI7IE1UX0FSQ0g9IndpbjY0IjsgTVRfRVhFX05BTUU9InRlcm1pbmFsNjQuZXhlIgogICAgICBN
+VF9VUkw9Imh0dHBzOi8vZG93bmxvYWQubXFsNS5jb20vY2RuL3dlYi9tZXRhcXVvdGVzLnNvZnR3
+YXJlLmNvcnAvbXQ1L210NXNldHVwLmV4ZSIKICAgICAgTVRfREVQUz0iJHtFQV9ERVBTX01UNTot
+JGRlZmF1bHRfZGVwc30iIDs7CiAgICAqKSBkaWUgbGliICIkKEwgImludmFsaWQgdGVybWluYWw6
+ICckezE6LX0nIiAidGVybWluYWwgaW52w6FsaWRvOiAnJHsxOi19JyIpIiA7OwogIGVzYWMKICBl
+eHBvcnQgV0lORVBSRUZJWD0iL2hvbWUvbXQvcHJlZml4LyRNVF9JRCIKICBleHBvcnQgV0lORUFS
+Q0g9IiRNVF9BUkNIIgogIE1UX01BUktFUj0iJFdJTkVQUkVGSVgvLm10X2V4ZV9wYXRoIgp9Jycn
+CnNyYyA9IHNyY1s6b2xkLnN0YXJ0KCldICsgbmV3ICsgc3JjW29sZC5lbmQoKTpdCm9wZW4ocGF0
+aCwgJ3cnKS53cml0ZShzcmMpClBZCiAgZWxzZQogICAgZGllICIkKEwgImNvbW1vbi5zaCBkb2Vz
+IG5vdCBzdXBwb3J0IGR5bmFtaWMgaWRzIGFuZCBjb3VsZCBub3QgYmUgcGF0Y2hlZCBhdXRvbWF0
+aWNhbGx5IiAiY29tbW9uLnNoIG7Do28gc3Vwb3J0YSBpZHMgZGluw6JtaWNvcyBlIG7Do28gcMO0
+ZGUgc2VyIGNvcnJpZ2lkbyBhdXRvbWF0aWNhbWVudGUiKSIKICBmaQpmaQoKIyAtLS0gRW5zdXJl
+IGJpbmQtbW91bnRzIGZvciBzdXBlcnZpc29yZC5jb25mIGFuZCBjb21tb24uc2ggKHBlcnNpc3Qg
+YWNyb3NzIHJlY3JlYXRlKSAtLS0KZW5zdXJlX2JpbmRfbW91bnRzKCkgewogIGxvY2FsIGNoYW5n
+ZWQ9MAogIGxvY2FsIGNvbmZfdm9sPSIuL2RvY2tlci9zdXBlcnZpc29yZC5jb25mOi9ldGMvc3Vw
+ZXJ2aXNvci9tdC5jb25mOnJvIgogIGxvY2FsIGNvbW1vbl92b2w9Ii4vZG9ja2VyL2xpYi9jb21t
+b24uc2g6L29wdC9tdC9saWIvY29tbW9uLnNoOnJvIgogIGlmICEgZ3JlcCAtcUYgInN1cGVydmlz
+b3JkLmNvbmY6L2V0Yy9zdXBlcnZpc29yL210LmNvbmYiICIkQ09NUE9TRV9GSUxFIjsgdGhlbgog
+ICAgY3AgLWEgIiRDT01QT1NFX0ZJTEUiICIkQ09NUE9TRV9GSUxFLmJhay4kKGRhdGUgKyVZJW0l
+ZCVIJU0lUykiCiAgICAjIEluc2VydCBhZnRlciB0aGUgaW5zdGFsbGVycyB2b2x1bWUgbGluZQog
+ICAgc2VkIC1pICIvaW5zdGFsbGVyczpcL2hvbWVcL210XC9pbnN0YWxsZXJzL2FcXCAgICAgIC0g
+JGNvbmZfdm9sXFxuICAgICAgLSAkY29tbW9uX3ZvbCIgIiRDT01QT1NFX0ZJTEUiCiAgICBjaGFu
+Z2VkPTEKICAgIGxvZyBJTkZPICIkKEwgImFkZGVkIGJpbmQtbW91bnRzIGZvciBzdXBlcnZpc29y
+ZC5jb25mIGFuZCBjb21tb24uc2giICJiaW5kLW1vdW50cyBkZSBzdXBlcnZpc29yZC5jb25mIGUg
+Y29tbW9uLnNoIGFkaWNpb25hZG9zIikiCiAgZmkKICBpZiAoKCBjaGFuZ2VkICkpOyB0aGVuCiAg
+ICBpZiAhIGRvY2tlciBjb21wb3NlIC1mICIkQ09NUE9TRV9GSUxFIiBjb25maWcgLXEgMj4vZGV2
+L251bGw7IHRoZW4KICAgICAgZGllICIkKEwgImNvbXBvc2UgaW52YWxpZCBhZnRlciBiaW5kLW1v
+dW50IGVkaXQ7IHJlc3RvcmUgLmJhayIgImNvbXBvc2UgaW52w6FsaWRvIGFww7NzIGVkacOnw6Nv
+IGRlIGJpbmQtbW91bnQ7IHJlc3RhdXJlIG8gLmJhayIpIgogICAgZmkKICBmaQogIHJldHVybiAk
+Y2hhbmdlZAp9CgojIC0tLSBHZW5lcmF0ZSBuZXh0IGlkIC0tLQpuZXh0X2lkKCkgewogIGxvY2Fs
+IGJhc2U9IiQxIiAgIyBtdDQgb3IgbXQ1CiAgbG9jYWwgc3VmZml4IGxldHRlcnM9ImJjZGVmZ2hp
+amtsbW5vcHFyc3R1dnd4eXoiIGkgYyBjYW5kCiAgIyBQcmVmZXIgc2luZ2xlIGxldHRlciB0aGVu
+IGRpZ2l0IGNvbWJvczsgc2tpcCB0aGUgYmFzZSBpdHNlbGYKICBmb3IgKChpPTA7IGk8JHsjbGV0
+dGVyc307IGkrKykpOyBkbwogICAgYz0iJHtsZXR0ZXJzOmk6MX0iCiAgICBjYW5kPSIke2Jhc2V9
+JHtjfSIKICAgIFtbIC1kICIkQVBQX0RJUi9kYXRhL3ByZWZpeC0kY2FuZCIgXV0gJiYgY29udGlu
+dWUKICAgIGdyZXAgLXFGICJbcHJvZ3JhbTokY2FuZF0iICIkU1VQRVJWSVNPUl9DT05GIiAyPi9k
+ZXYvbnVsbCAmJiBjb250aW51ZQogICAgcHJpbnRmICclcycgIiRjYW5kIgogICAgcmV0dXJuIDAK
+ICBkb25lCiAgIyBmYWxsYmFjazogbXQ0YjIsIG10NWMzIOKApgogIGZvciAoKGk9MjsgaTw9OTk7
+IGkrKykpOyBkbwogICAgZm9yICgoaj0wOyBqPCR7I2xldHRlcnN9OyBqKyspKTsgZG8KICAgICAg
+Yz0iJHtsZXR0ZXJzOmo6MX0iCiAgICAgIGNhbmQ9IiR7YmFzZX0ke2N9JHtpfSIKICAgICAgW1sg
+JHsjY2FuZH0gLWd0IDYgXV0gJiYgY29udGludWUgICMga2VlcCB3aXRoaW4gezAsM30gZXh0cmEg
+Y2hhcnMgYWZ0ZXIgbXQ0L210NQogICAgICBbWyAtZCAiJEFQUF9ESVIvZGF0YS9wcmVmaXgtJGNh
+bmQiIF1dICYmIGNvbnRpbnVlCiAgICAgIGdyZXAgLXFGICJbcHJvZ3JhbTokY2FuZF0iICIkU1VQ
+RVJWSVNPUl9DT05GIiAyPi9kZXYvbnVsbCAmJiBjb250aW51ZQogICAgICBwcmludGYgJyVzJyAi
+JGNhbmQiCiAgICAgIHJldHVybiAwCiAgICBkb25lCiAgZG9uZQogIHJldHVybiAxCn0KCmlmIFtb
+IC1uICIkUkVRX0lEIiBdXTsgdGhlbgogIElEPSIkUkVRX0lEIgogIFtbICIkSUQiID1+IF5tdFs0
+NV1bYS16MC05XXswLDN9JCBdXSB8fCBkaWUgIiQoTCAiaW52YWxpZCBpZCAnJElEJyAocmVnZXg6
+IF5tdFs0NV1bYS16MC05XXswLDN9JCkiICJpZCBpbnbDoWxpZG8gJyRJRCciKSIKICAjIHRpcG8g
+bXVzdCBtYXRjaCBpZCBwcmVmaXgKICBpZiBbWyAiJFRJUE8iID09ICJtdDQiICYmICIkSUQiICE9
+IG10NCogXV07IHRoZW4gZGllICIkKEwgImlkICRJRCBpcyBub3QgYW4gbXQ0IGlkIiAiaWQgJElE
+IG7Do28gw6kgbXQ0IikiOyBmaQogIGlmIFtbICIkVElQTyIgPT0gIm10NSIgJiYgIiRJRCIgIT0g
+bXQ1KiBdXTsgdGhlbiBkaWUgIiQoTCAiaWQgJElEIGlzIG5vdCBhbiBtdDUgaWQiICJpZCAkSUQg
+bsOjbyDDqSBtdDUiKSI7IGZpCmVsc2UKICBJRD0iJChuZXh0X2lkICIkVElQTyIpIiB8fCBkaWUg
+IiQoTCAiY291bGQgbm90IGFsbG9jYXRlIGEgZnJlZSBpZCBmb3IgJFRJUE8iICJuw6NvIGZvaSBw
+b3Nzw612ZWwgYWxvY2FyIHVtIGlkIGxpdnJlIHBhcmEgJFRJUE8iKSIKZmkKCkJBU0VfSUQ9IiRU
+SVBPIiAgICMgbXQ0IG9yIG10NSDigJQgc291cmNlIG9mIFByb2dyYW0gRmlsZXMgY29weQpQUkVG
+SVhfRElSPSIkQVBQX0RJUi9kYXRhL3ByZWZpeC0kSUQiCkJBU0VfUFJFRklYPSIkQVBQX0RJUi9k
+YXRhL3ByZWZpeC0kQkFTRV9JRCIKVk9MX0xJTkU9Ii4vZGF0YS9wcmVmaXgtJElEOi9ob21lL210
+L3ByZWZpeC8kSUQiCgpsb2cgSU5GTyAiJChMICJ0YXJnZXQgaWQ6ICRJRCAodHlwZSAkVElQTywg
+YmFzZSAkQkFTRV9JRCkiICJpZCBhbHZvOiAkSUQgKHRpcG8gJFRJUE8sIGJhc2UgJEJBU0VfSUQp
+IikiCgojIERpc2sgY2hlY2s6IG5lZWQgfjIgR0IgZnJlZQpGUkVFX0dCPSIkKGRmIC1CRyAtLW91
+dHB1dD1hdmFpbCAiJEFQUF9ESVIiIDI+L2Rldi9udWxsIHwgYXdrICdOUj09Mntnc3ViKC9bXjAt
+OV0vLCIiLCQxKTsgcHJpbnQgJDErMH0nKSIKaWYgW1sgLW4gIiRGUkVFX0dCIiAmJiAiJEZSRUVf
+R0IiICE9ICIwIiBdXSAmJiAoKCBGUkVFX0dCIDwgMiApKTsgdGhlbgogIGRpZSAiJChMICJub3Qg
+ZW5vdWdoIGRpc2sgc3BhY2U6ICR7RlJFRV9HQn1HQiBmcmVlIChuZWVkIOKJpSAyR0IpIiAiZXNw
+YcOnbyBlbSBkaXNjbyBpbnN1ZmljaWVudGU6ICR7RlJFRV9HQn1HQiBsaXZyZXMgKHByZWNpc2Eg
+4omlIDJHQikiKSIKZmkKCiMgUkFNIGhldXJpc3RpYwpOX1RFUk09IiQoZmluZCAiJEFQUF9ESVIv
+ZGF0YSIgLW1heGRlcHRoIDEgLXR5cGUgZCAtbmFtZSAncHJlZml4LSonIDI+L2Rldi9udWxsIHwg
+d2MgLWwpIgpOX1RFUk09JCgoTl9URVJNICsgMSkpCk1FTV9MSU1JVF9SQVc9IiQoZ3JlcCAtRSAn
+Xk1FTV9MSU1JVD0nICIkRU5WX0ZJTEUiIDI+L2Rldi9udWxsIHwgaGVhZCAtMSB8IGN1dCAtZD0g
+LWYyLSB8IHRyIC1kICdccicgfHwgdHJ1ZSkiCk1FTV9MSU1JVF9SQVc9IiR7TUVNX0xJTUlUX1JB
+VyNcIn0iOyBNRU1fTElNSVRfUkFXPSIke01FTV9MSU1JVF9SQVclXCJ9IgpNRU1fTElNSVRfUkFX
+PSIke01FTV9MSU1JVF9SQVcjXCd9IjsgTUVNX0xJTUlUX1JBVz0iJHtNRU1fTElNSVRfUkFXJVwn
+fSIKTUVNX01CPSIke01FTV9MSU1JVF9SQVclbX0iCk1FTV9NQj0iJHtNRU1fTUIlTX0iCk1FTV9N
+Qj0iJHtNRU1fTUIlJVteMC05XSp9IiAgICMga2VlcCBvbmx5IGxlYWRpbmcgZGlnaXRzCmlmIFtb
+ICIkTUVNX01CIiA9fiBeWzAtOV0rJCBdXSAmJiAoKCBNRU1fTUIgPCA1MDAgKiBOX1RFUk0gKSk7
+IHRoZW4KICB3YXJuICIkKEwgIk1FTV9MSU1JVD0ke01FTV9MSU1JVF9SQVd9IG1heSBiZSBsb3cg
+Zm9yICROX1RFUk0gdGVybWluYWxzIChydWxlIG9mIHRodW1iOiDiiaU1MDBtIGVhY2gpLiBDb25z
+aWRlciByYWlzaW5nIGl0IGluIC5lbnYuIiAiTUVNX0xJTUlUPSR7TUVNX0xJTUlUX1JBV30gcG9k
+ZSBzZXIgYmFpeG8gcGFyYSAkTl9URVJNIHRlcm1pbmFpcyAocmVncmE6IOKJpTUwMG0gY2FkYSku
+IENvbnNpZGVyZSBhdW1lbnRhciBubyAuZW52LiIpIgpmaQoKIyBJZGVtcG90ZW5jeTogaWYgZnVs
+bHkgaW50YWN0LCBleGl0IHN1Y2Nlc3MKaWYgW1sgLXMgIiRQUkVGSVhfRElSLy5tdF9leGVfcGF0
+aCIgJiYgLWYgIiRQUkVGSVhfRElSLy5tdF9wcmVmaXhfcmVhZHkiIF1dOyB0aGVuCiAgbG9jYWxf
+ZXhlX2hvc3Q9IiIKICBleGVfYz0iJCg8IiRQUkVGSVhfRElSLy5tdF9leGVfcGF0aCIpIgogIGV4
+ZV9jPSIke2V4ZV9jLy9cXC8vfSI7IGV4ZV9jPSIke2V4ZV9jI1tBLVphLXpdOn0iCiAgbG9jYWxf
+ZXhlX2hvc3Q9IiR7ZXhlX2MvIyIvaG9tZS9tdC9wcmVmaXgvJElEIi8kUFJFRklYX0RJUn0iCiAg
+aWYgW1sgLWYgIiRsb2NhbF9leGVfaG9zdCIgXV07IHRoZW4KICAgIG9rICIkKEwgIiRJRCBhbHJl
+YWR5IGluc3RhbGxlZCBhbmQgaW50YWN0OyBub3RoaW5nIHRvIGRvIiAiJElEIGrDoSBpbnN0YWxh
+ZG8gZSDDrW50ZWdybzsgbmFkYSBhIGZhemVyIikiCiAgICAjIEVuc3VyZSBzdXBlcnZpc29yZCBr
+bm93cyBhYm91dCBpdAogICAgaWYgY29udGFpbmVyX3J1bm5pbmc7IHRoZW4KICAgICAgaWYgISBn
+cmVwIC1xRiAiW3Byb2dyYW06JElEXSIgIiRTVVBFUlZJU09SX0NPTkYiOyB0aGVuCiAgICAgICAg
+d2FybiAiJChMICJwcm9ncmFtIGJsb2NrIG1pc3Npbmc7IHdpbGwgcmVwYWlyIHN1cGVydmlzb3Jk
+IGVudHJ5IiAiYmxvY28gZG8gcHJvZ3JhbWEgYXVzZW50ZTsgdm91IHJlcGFyYXIgYSBlbnRyYWRh
+IGRvIHN1cGVydmlzb3JkIikiCiAgICAgIGVsc2UKICAgICAgICBkYyBleGVjIC1UIG10IG10LXN2
+IHN0YXJ0ICIkSUQiID4vZGV2L251bGwgMj4mMSB8fCB0cnVlCiAgICAgICAgZXhpdCAwCiAgICAg
+IGZpCiAgICBlbHNlCiAgICAgIGV4aXQgMAogICAgZmkKICBmaQpmaQoKIyBCYXNlIHRlcm1pbmFs
+IG11c3QgZXhpc3QgKHdlIGNvcHkgUHJvZ3JhbSBGaWxlcyBmcm9tIGl0KQppZiBbWyAhIC1zICIk
+QkFTRV9QUkVGSVgvLm10X2V4ZV9wYXRoIiBdXTsgdGhlbgogIGRpZSAiJChMICJiYXNlIHRlcm1p
+bmFsICRCQVNFX0lEIGlzIG5vdCBpbnN0YWxsZWQuIEluc3RhbGwgaXQgZmlyc3QgKG1lbnUgb3B0
+aW9uIDIpLiIgInRlcm1pbmFsIGJhc2UgJEJBU0VfSUQgbsOjbyBlc3TDoSBpbnN0YWxhZG8uIElu
+c3RhbGUgcHJpbWVpcm8gKG9ww6fDo28gMiBkbyBtZW51KS4iKSIKZmkKCmNvbnRhaW5lcl9ydW5u
+aW5nIHx8IGRpZSAiJChMICJjb250YWluZXIgaXMgbm90IHJ1bm5pbmc7IHN0YXJ0IGl0IGZpcnN0
+IiAiY29udGFpbmVyIG7Do28gZXN0w6Egcm9kYW5kbzsgaW5pY2llLW8gcHJpbWVpcm8iKSIKCiMg
+QmluZC1tb3VudHMgKG1heSB0cmlnZ2VyIGEgcmVjcmVhdGUgbGF0ZXIpCk5FRURfUkVDUkVBVEU9
+MAppZiBlbnN1cmVfYmluZF9tb3VudHM7IHRoZW4gTkVFRF9SRUNSRUFURT0xOyBmaQoKIyAtLS0g
+MSkgQ3JlYXRlIGhvc3QgcHJlZml4IGRpciAtLS0KbWtkaXIgLXAgIiRQUkVGSVhfRElSIgpjaG93
+biAxMDAwOjEwMDAgIiRQUkVGSVhfRElSIgpjaG1vZCA3MDAgIiRQUkVGSVhfRElSIgpvayAiJChM
+ICJjcmVhdGVkICRQUkVGSVhfRElSIiAiY3JpYWRvICRQUkVGSVhfRElSIikiCgojIC0tLSAyKSBB
+ZGQgdm9sdW1lIHRvIGNvbXBvc2UgKGlkZW1wb3RlbnQpIC0tLQppZiAhIGdyZXAgLXFGICIkVk9M
+X0xJTkUiICIkQ09NUE9TRV9GSUxFIjsgdGhlbgogIGNwIC1hICIkQ09NUE9TRV9GSUxFIiAiJENP
+TVBPU0VfRklMRS5iYWsuJChkYXRlICslWSVtJWQlSCVNJVMpIgogICMgSW5zZXJ0IGFmdGVyIHRo
+ZSBsYXN0IHByZWZpeCB2b2x1bWUgb3IgYWZ0ZXIgaW5zdGFsbGVycwogIGlmIGdyZXAgLXEgJ3By
+ZWZpeC1tdCcgIiRDT01QT1NFX0ZJTEUiOyB0aGVuCiAgICAjIGFwcGVuZCBhZnRlciB0aGUgbGFz
+dCAuL2RhdGEvcHJlZml4LSBsaW5lIGluc2lkZSB2b2x1bWVzCiAgICBhd2sgLXYgbGluZT0iICAg
+ICAgLSAkVk9MX0xJTkUiICcKICAgICAgL3ByZWZpeC0uKjpcL2hvbWVcL210XC9wcmVmaXhcLy8g
+eyBsYXN0PU5SIH0KICAgICAgeyBsaW5lc1tOUl09JDAgfQogICAgICBFTkQgewogICAgICAgIGZv
+ciAoaT0xOyBpPD1OUjsgaSsrKSB7CiAgICAgICAgICBwcmludCBsaW5lc1tpXQogICAgICAgICAg
+aWYgKGk9PWxhc3QpIHByaW50IGxpbmUKICAgICAgICB9CiAgICAgIH0KICAgICcgIiRDT01QT1NF
+X0ZJTEUiID4gIiRDT01QT1NFX0ZJTEUudG1wIiAmJiBtdiAiJENPTVBPU0VfRklMRS50bXAiICIk
+Q09NUE9TRV9GSUxFIgogIGVsc2UKICAgIHNlZCAtaSAiL2luc3RhbGxlcnM6XC9ob21lXC9tdFwv
+aW5zdGFsbGVycy9hXFwgICAgICAtICRWT0xfTElORSIgIiRDT01QT1NFX0ZJTEUiCiAgZmkKICBp
+ZiAhIGRvY2tlciBjb21wb3NlIC1mICIkQ09NUE9TRV9GSUxFIiBjb25maWcgLXEgMj4vZGV2L251
+bGw7IHRoZW4KICAgIGRpZSAiJChMICJjb21wb3NlIGludmFsaWQgYWZ0ZXIgdm9sdW1lIGFkZDsg
+cmVzdG9yZSAuYmFrIGFuZCByZW1vdmUgJFBSRUZJWF9ESVIiICJjb21wb3NlIGludsOhbGlkbyBh
+cMOzcyBhZGljaW9uYXIgdm9sdW1lOyByZXN0YXVyZSBvIC5iYWsgZSBhcGFndWUgJFBSRUZJWF9E
+SVIiKSIKICBmaQogIE5FRURfUkVDUkVBVEU9MQogIG9rICIkKEwgInZvbHVtZSBhZGRlZCB0byBk
+b2NrZXItY29tcG9zZS55bWwiICJ2b2x1bWUgYWRpY2lvbmFkbyBhbyBkb2NrZXItY29tcG9zZS55
+bWwiKSIKICBlY2hvICIgICQoTCAiTk9URTogdG8gcmV2ZXJ0LCByZW1vdmUgdGhlIGxpbmU6ICRW
+T0xfTElORSIgIk5PVEE6IHBhcmEgcmV2ZXJ0ZXIsIHJlbW92YSBhIGxpbmhhOiAkVk9MX0xJTkUi
+KSIKZWxzZQogIG9rICIkKEwgInZvbHVtZSBhbHJlYWR5IHByZXNlbnQiICJ2b2x1bWUgasOhIHBy
+ZXNlbnRlIikiCmZpCgojIC0tLSAzKSBBZGQgW3Byb2dyYW06aWRdIHRvIHN1cGVydmlzb3JkLmNv
+bmYgKGlkZW1wb3RlbnQpIC0tLQppZiAhIGdyZXAgLXFGICJbcHJvZ3JhbTokSURdIiAiJFNVUEVS
+VklTT1JfQ09ORiI7IHRoZW4KICBjcCAtYSAiJFNVUEVSVklTT1JfQ09ORiIgIiRTVVBFUlZJU09S
+X0NPTkYuYmFrLiQoZGF0ZSArJVklbSVkJUglTSVTKSIKICAjIEZpbmQgcHJpb3JpdHkgb2YgYmFz
+ZSBhbmQgdXNlIGJhc2UrMTAgZm9yIG5ldyBvbmUgKG9yIG1heCsxMCkKICBiYXNlX3ByaW8KICBi
+YXNlX3ByaW89IiQoYXdrIC12IGI9IiRCQVNFX0lEIiAnCiAgICAkMCB+ICJeXFxbcHJvZ3JhbToi
+IGIgIlxcXSIgeyBpbmI9MTsgbmV4dCB9CiAgICBpbmIgJiYgL15wcmlvcml0eT0vIHsgc3ViKC9w
+cmlvcml0eT0vLCIiKTsgcHJpbnQ7IGV4aXQgfQogICcgIiRTVVBFUlZJU09SX0NPTkYiKSIKICBi
+YXNlX3ByaW89IiR7YmFzZV9wcmlvOi01MH0iCiAgbmV3X3ByaW89JCgoYmFzZV9wcmlvICsgMTAg
+KyAkKGdyZXAgLWMgJ15cW3Byb2dyYW06bXQnICIkU1VQRVJWSVNPUl9DT05GIiB8fCBlY2hvIDAp
+KSkKICBjYXQgPj4gIiRTVVBFUlZJU09SX0NPTkYiIDw8RU9GCgpbcHJvZ3JhbTokSURdCmNvbW1h
+bmQ9L29wdC9tdC9iaW4vcnVuLXRlcm1pbmFsICRJRAplbnZpcm9ubWVudD1ESVNQTEFZPSI6OTki
+CnByaW9yaXR5PSRuZXdfcHJpbwphdXRvcmVzdGFydD10cnVlCnN0YXJ0c2Vjcz0xNQpzdGFydHJl
+dHJpZXM9MTAKc3RvcHNpZ25hbD1URVJNCnN0b3B3YWl0c2Vjcz02MApzdG9wYXNncm91cD10cnVl
+CmtpbGxhc2dyb3VwPXRydWUKcmVkaXJlY3Rfc3RkZXJyPXRydWUKc3Rkb3V0X2xvZ2ZpbGU9L2Rl
+di9zdGRvdXQKc3Rkb3V0X2xvZ2ZpbGVfbWF4Ynl0ZXM9MApFT0YKICBvayAiJChMICJhZGRlZCBb
+cHJvZ3JhbTokSURdIHRvIHN1cGVydmlzb3JkLmNvbmYiICJhZGljaW9uYWRvIFtwcm9ncmFtOiRJ
+RF0gYW8gc3VwZXJ2aXNvcmQuY29uZiIpIgogIGVjaG8gIiAgJChMICJOT1RFOiB0byByZXZlcnQs
+IHJlbW92ZSB0aGUgW3Byb2dyYW06JElEXSBibG9jayBmcm9tIHN1cGVydmlzb3JkLmNvbmYiICJO
+T1RBOiBwYXJhIHJldmVydGVyLCByZW1vdmEgbyBibG9jbyBbcHJvZ3JhbTokSURdIGRvIHN1cGVy
+dmlzb3JkLmNvbmYiKSIKZWxzZQogIG9rICIkKEwgInN1cGVydmlzb3JkIHByb2dyYW0gYmxvY2sg
+YWxyZWFkeSBwcmVzZW50IiAiYmxvY28gZG8gcHJvZ3JhbWEgbm8gc3VwZXJ2aXNvcmQgasOhIHBy
+ZXNlbnRlIikiCmZpCgojIC0tLSA0KSBXaW5lIHByZWZpeCBmcm9tIHNjcmF0Y2ggKE5FVkVSIGNv
+cHkgd2hvbGUgcHJlZml4KSAtLS0KaWYgW1sgISAtZiAiJFBSRUZJWF9ESVIvLm10X3ByZWZpeF9y
+ZWFkeSIgXV07IHRoZW4KICBsb2cgSU5GTyAiJChMICJjcmVhdGluZyBXaW5lIHByZWZpeCBmcm9t
+IHNjcmF0Y2ggKHdpbmVib290IC0taW5pdCkiICJjcmlhbmRvIHByZWZpeG8gV2luZSBkbyB6ZXJv
+ICh3aW5lYm9vdCAtLWluaXQpIikiCiAgIyBFbnN1cmUgdGhlIGVtcHR5IGRpciBpcyBtb3VudGVk
+OyBpZiB2b2x1bWUgd2FzIGp1c3QgYWRkZWQgd2UgbXVzdCByZWNyZWF0ZSBmaXJzdAogIGlmICgo
+IE5FRURfUkVDUkVBVEUgKSk7IHRoZW4KICAgIHdhcm4gIiQoTCAicmVjcmVhdGluZyBjb250YWlu
+ZXIgdG8gcGljayB1cCBuZXcgdm9sdW1lIChub1ZOQyBkcm9wcyB+MzBzKSIgInJlY3JpYW5kbyBj
+b250YWluZXIgcGFyYSBwZWdhciBvIG5vdm8gdm9sdW1lIChub1ZOQyBjYWkgfjMwcykiKSIKICAg
+IGRjIHVwIC1kIC0tZm9yY2UtcmVjcmVhdGUgPi9kZXYvbnVsbCAyPiYxIHx8IGRpZSAiJChMICJj
+b21wb3NlIHVwIC0tZm9yY2UtcmVjcmVhdGUgZmFpbGVkIiAiY29tcG9zZSB1cCAtLWZvcmNlLXJl
+Y3JlYXRlIGZhbGhvdSIpIgogICAgTkVFRF9SRUNSRUFURT0wCiAgICAjIHdhaXQgZm9yIHN1cGVy
+dmlzb3IKICAgIGkKICAgIGZvciBpIGluICQoc2VxIDEgMzApOyBkbwogICAgICBkYyBleGVjIC1U
+IG10IHRlc3QgLVMgL3RtcC9zdXBlcnZpc29yLnNvY2sgPi9kZXYvbnVsbCAyPiYxICYmIGJyZWFr
+CiAgICAgIHNsZWVwIDIKICAgIGRvbmUKICBmaQoKICBkYyBleGVjIC1UIC1lIFdJTkVQUkVGSVg9
+Ii9ob21lL210L3ByZWZpeC8kSUQiIC1lIFdJTkVBUkNIPXdpbjY0IFwKICAgIC1lIFdJTkVETExP
+VkVSUklERVM9Im1zY29yZWUsbXNodG1sPWQ7d2luZW1lbnVidWlsZGVyLmV4ZT1kIiBcCiAgICBt
+dCB0aW1lb3V0IDMwMCB3aW5lYm9vdCAtLWluaXQgXAogICAgfHwgZGllICIkKEwgIndpbmVib290
+IC0taW5pdCBmYWlsZWQgZm9yICRJRCIgIndpbmVib290IC0taW5pdCBmYWxob3UgcGFyYSAkSUQi
+KSIKCiAgZGMgZXhlYyAtVCAtZSBXSU5FUFJFRklYPSIvaG9tZS9tdC9wcmVmaXgvJElEIiBcCiAg
+ICBtdCB0aW1lb3V0IDYwIHdpbmUgcmVnIGFkZCAnSEtDVVxTb2Z0d2FyZVxXaW5lJyAvdiBWZXJz
+aW9uIC9kIHdpbjExIC9mID4vZGV2L251bGwgMj4mMSB8fCB0cnVlCgogIGRjIGV4ZWMgLVQgLWUg
+V0lORVBSRUZJWD0iL2hvbWUvbXQvcHJlZml4LyRJRCIgbXQgd2luZXNlcnZlciAtayA+L2Rldi9u
+dWxsIDI+JjEgfHwgdHJ1ZQogIHRvdWNoICIkUFJFRklYX0RJUi8ubXRfcHJlZml4X3JlYWR5Igog
+IGNob3duIDEwMDA6MTAwMCAiJFBSRUZJWF9ESVIvLm10X3ByZWZpeF9yZWFkeSIKICBvayAiJChM
+ICJXaW5lIHByZWZpeCByZWFkeSIgInByZWZpeG8gV2luZSBwcm9udG8iKSIKZWxzZQogIG9rICIk
+KEwgIldpbmUgcHJlZml4IGFscmVhZHkgbWFya2VkIHJlYWR5IiAicHJlZml4byBXaW5lIGrDoSBt
+YXJjYWRvIGNvbW8gcHJvbnRvIikiCiAgaWYgKCggTkVFRF9SRUNSRUFURSApKTsgdGhlbgogICAg
+d2FybiAiJChMICJyZWNyZWF0aW5nIGNvbnRhaW5lciAobm9WTkMgZHJvcHMgfjMwcykiICJyZWNy
+aWFuZG8gY29udGFpbmVyIChub1ZOQyBjYWkgfjMwcykiKSIKICAgIGRjIHVwIC1kIC0tZm9yY2Ut
+cmVjcmVhdGUgPi9kZXYvbnVsbCAyPiYxIHx8IGRpZSAiJChMICJjb21wb3NlIHVwIGZhaWxlZCIg
+ImNvbXBvc2UgdXAgZmFsaG91IikiCiAgICBORUVEX1JFQ1JFQVRFPTAKICAgIGkKICAgIGZvciBp
+IGluICQoc2VxIDEgMzApOyBkbwogICAgICBkYyBleGVjIC1UIG10IHRlc3QgLVMgL3RtcC9zdXBl
+cnZpc29yLnNvY2sgPi9kZXYvbnVsbCAyPiYxICYmIGJyZWFrCiAgICAgIHNsZWVwIDIKICAgIGRv
+bmUKICBmaQpmaQoKIyAtLS0gNSkgQ29weSBvbmx5IFByb2dyYW0gRmlsZXMvTWV0YVRyYWRlciog
+ZnJvbSBiYXNlIC0tLQppZiBbWyAhIC1zICIkUFJFRklYX0RJUi8ubXRfZXhlX3BhdGgiIF1dOyB0
+aGVuCiAgbG9nIElORk8gIiQoTCAiY29weWluZyBNZXRhVHJhZGVyIHByb2dyYW0gZmlsZXMgZnJv
+bSAkQkFTRV9JRCAoc3RvcCBiYXNlIGZpcnN0KSIgImNvcGlhbmRvIGFycXVpdm9zIGRvIE1ldGFU
+cmFkZXIgZGUgJEJBU0VfSUQgKHBhcm8gYSBiYXNlIGFudGVzKSIpIgogIGRjIGV4ZWMgLVQgbXQg
+bXQtc3Ygc3RvcCAiJEJBU0VfSUQiID4vZGV2L251bGwgMj4mMSB8fCB0cnVlCiAgc2xlZXAgMwoK
+ICAjIExvY2F0ZSBzb3VyY2UgUHJvZ3JhbSBGaWxlcyBmb2xkZXIgb24gaG9zdAogIHNyY19tdD0i
+IgogIHNyY19tdD0iJChmaW5kICIkQkFTRV9QUkVGSVgvZHJpdmVfYyIgLW1heGRlcHRoIDQgLXR5
+cGUgZCBcKCAtaW5hbWUgJ01ldGFUcmFkZXIgNScgLW8gLWluYW1lICdNZXRhVHJhZGVyIDQnIC1v
+IC1pbmFtZSAnTWV0YVRyYWRlcionIFwpIFwKICAgICEgLXBhdGggJyovd2luZG93cy8qJyAyPi9k
+ZXYvbnVsbCB8IGhlYWQgLTEgfHwgdHJ1ZSkiCiAgaWYgW1sgLXogIiRzcmNfbXQiIF1dOyB0aGVu
+CiAgICBkYyBleGVjIC1UIG10IG10LXN2IHN0YXJ0ICIkQkFTRV9JRCIgPi9kZXYvbnVsbCAyPiYx
+IHx8IHRydWUKICAgIGRpZSAiJChMICJjb3VsZCBub3QgZmluZCBNZXRhVHJhZGVyIGZvbGRlciB1
+bmRlciAkQkFTRV9QUkVGSVgvZHJpdmVfYyIgIm7Do28gYWNoZWkgcGFzdGEgTWV0YVRyYWRlciBl
+bSAkQkFTRV9QUkVGSVgvZHJpdmVfYyIpIgogIGZpCgogICMgRGVzdGluYXRpb246IHNhbWUgcmVs
+YXRpdmUgcGF0aCB1bmRlciBuZXcgcHJlZml4LCB3aXRoIGEgc3VmZml4IHRvIGF2b2lkIG11dGV4
+IGNvbGxpc2lvbnMKICByZWw9IiR7c3JjX210IyIkQkFTRV9QUkVGSVgvIn0iCiAgZGVzdF9wYXJl
+bnQ9IiRQUkVGSVhfRElSLyQoZGlybmFtZSAiJHJlbCIpIgogIGJhc2VfbmFtZT0iJChiYXNlbmFt
+ZSAiJHNyY19tdCIpIgogIGRlc3RfbmFtZT0iJHtiYXNlX25hbWV9IC0gJHtJRH0iCiAgZGVzdF9t
+dD0iJGRlc3RfcGFyZW50LyRkZXN0X25hbWUiCiAgbWtkaXIgLXAgIiRkZXN0X3BhcmVudCIKCiAg
+IyBDb3B5IHRvbGVyYXRpbmcgZXZhcG9yYXRpbmcgZmlsZXMKICAoCiAgICBzZXQgK2UKICAgIGNw
+IC1hICIkc3JjX210IiAiJGRlc3RfbXQiIDI+L2Rldi9udWxsIHx8IHRydWUKICAgICMgc2Vjb25k
+IHBhc3MgZm9yIGFueXRoaW5nIHRoYXQgYXBwZWFyZWQKICAgIHJzeW5jIC1hIC0taWdub3JlLWVy
+cm9ycyAiJHNyY19tdC8iICIkZGVzdF9tdC8iIDI+L2Rldi9udWxsIHx8IFwKICAgICAgY3AgLWEg
+IiRzcmNfbXQvLiIgIiRkZXN0X210LyIgMj4vZGV2L251bGwgfHwgdHJ1ZQogICkKICBjaG93biAt
+UiAxMDAwOjEwMDAgIiRQUkVGSVhfRElSL2RyaXZlX2MiIDI+L2Rldi9udWxsIHx8IHRydWUKCiAg
+IyBGaW5kIHRoZSBleGUgaW5zaWRlIGRlc3QKICBleGVfbmFtZT0idGVybWluYWw2NC5leGUiCiAg
+W1sgIiRUSVBPIiA9PSAibXQ0IiBdXSAmJiBleGVfbmFtZT0idGVybWluYWwuZXhlIgogIGZvdW5k
+CiAgZm91bmQ9IiQoZmluZCAiJGRlc3RfbXQiIC1tYXhkZXB0aCAzIC10eXBlIGYgLWluYW1lICIk
+ZXhlX25hbWUiIC1wcmludCAtcXVpdCAyPi9kZXYvbnVsbCB8fCB0cnVlKSIKICBpZiBbWyAteiAi
+JGZvdW5kIiAmJiAiJFRJUE8iID09ICJtdDQiIF1dOyB0aGVuCiAgICBmb3VuZD0iJChmaW5kICIk
+ZGVzdF9tdCIgLW1heGRlcHRoIDMgLXR5cGUgZiAtaW5hbWUgJ3Rlcm1pbmFsNjQuZXhlJyAtcHJp
+bnQgLXF1aXQgMj4vZGV2L251bGwgfHwgdHJ1ZSkiCiAgZmkKICBpZiBbWyAteiAiJGZvdW5kIiBd
+XTsgdGhlbgogICAgZGMgZXhlYyAtVCBtdCBtdC1zdiBzdGFydCAiJEJBU0VfSUQiID4vZGV2L251
+bGwgMj4mMSB8fCB0cnVlCiAgICBkaWUgIiQoTCAiZXhlY3V0YWJsZSBub3QgZm91bmQgYWZ0ZXIg
+Y29weSBpbiAkZGVzdF9tdCIgImV4ZWN1dMOhdmVsIG7Do28gZW5jb250cmFkbyBhcMOzcyBjw7Nw
+aWEgZW0gJGRlc3RfbXQiKSIKICBmaQoKICAjIENvbnRhaW5lciBwYXRoIGZvciBtYXJrZXIKICBj
+b250X3BhdGg9IiR7Zm91bmQvIyIkUFJFRklYX0RJUiIvXC9ob21lXC9tdFwvcHJlZml4XC8kSUR9
+IgogIHByaW50ZiAnJXNcbicgIiRjb250X3BhdGgiID4gIiRQUkVGSVhfRElSLy5tdF9leGVfcGF0
+aCIKICBjaG93biAxMDAwOjEwMDAgIiRQUkVGSVhfRElSLy5tdF9leGVfcGF0aCIKICBjaG1vZCA3
+MDAgIiRQUkVGSVhfRElSIgoKICAjIFJlc3RhcnQgYmFzZQogIGRjIGV4ZWMgLVQgbXQgbXQtc3Yg
+c3RhcnQgIiRCQVNFX0lEIiA+L2Rldi9udWxsIDI+JjEgfHwgdHJ1ZQogIG9rICIkKEwgInByb2dy
+YW0gZmlsZXMgY29waWVkOyBtYXJrZXIg4oaSICRjb250X3BhdGgiICJhcnF1aXZvcyBjb3BpYWRv
+czsgbWFyY2Fkb3Ig4oaSICRjb250X3BhdGgiKSIKZWxzZQogIG9rICIkKEwgIi5tdF9leGVfcGF0
+aCBhbHJlYWR5IHByZXNlbnQiICIubXRfZXhlX3BhdGggasOhIHByZXNlbnRlIikiCmZpCgpjaG93
+biAtUiAxMDAwOjEwMDAgIiRQUkVGSVhfRElSIiAyPi9kZXYvbnVsbCB8fCB0cnVlCgojIC0tLSA2
+KSBTdGFydCB0aGUgbmV3IHByb2dyYW0gLS0tCmlmICgoIE5FRURfUkVDUkVBVEUgKSk7IHRoZW4K
+ICB3YXJuICIkKEwgImZpbmFsIHJlY3JlYXRlIHRvIGFwcGx5IHJlbWFpbmluZyBjaGFuZ2VzIiAi
+cmVjcmlhw6fDo28gZmluYWwgcGFyYSBhcGxpY2FyIG11ZGFuw6dhcyByZXN0YW50ZXMiKSIKICBk
+YyB1cCAtZCAtLWZvcmNlLXJlY3JlYXRlID4vZGV2L251bGwgMj4mMSB8fCBkaWUgIiQoTCAiY29t
+cG9zZSB1cCBmYWlsZWQiICJjb21wb3NlIHVwIGZhbGhvdSIpIgogIGkKICBmb3IgaSBpbiAkKHNl
+cSAxIDMwKTsgZG8KICAgIGRjIGV4ZWMgLVQgbXQgdGVzdCAtUyAvdG1wL3N1cGVydmlzb3Iuc29j
+ayA+L2Rldi9udWxsIDI+JjEgJiYgYnJlYWsKICAgIHNsZWVwIDIKICBkb25lCmZpCgpkYyBleGVj
+IC1UIG10IG10LXN2IHJlcmVhZCA+L2Rldi9udWxsIDI+JjEgfHwgdHJ1ZQpkYyBleGVjIC1UIG10
+IG10LXN2IHVwZGF0ZSA+L2Rldi9udWxsIDI+JjEgfHwgdHJ1ZQpkYyBleGVjIC1UIG10IG10LXN2
+IHN0YXJ0ICIkSUQiID4vZGV2L251bGwgMj4mMSB8fCB0cnVlCgojIFdhaXQgdXAgdG8gfjMgbWlu
+IGZvciBSVU5OSU5HCnN0PSIiIGkKZm9yIGkgaW4gJChzZXEgMSAzNik7IGRvCiAgc3Q9IiQoZGMg
+ZXhlYyAtVCBtdCBtdC1zdiBzdGF0dXMgIiRJRCIgMj4vZGV2L251bGwgfCBoZWFkIC0xIHx8IHRy
+dWUpIgogIGlmIFtbICIkc3QiID09ICpSVU5OSU5HKiBdXTsgdGhlbgogICAgb2sgIiQoTCAiJElE
+IGlzIFJVTk5JTkciICIkSUQgZXN0w6EgUlVOTklORyIpIgogICAgZXhpdCAwCiAgZmkKICBzbGVl
+cCA1CmRvbmUKCndhcm4gIiQoTCAiJElEIGRpZCBub3QgcmVhY2ggUlVOTklORyAobGFzdCBzdGF0
+dXM6ICRzdCkiICIkSUQgbsOjbyBjaGVnb3UgYSBSVU5OSU5HICjDumx0aW1vIHN0YXR1czogJHN0
+KSIpIgplY2hvICIgIC0tLSByZWNlbnQgY29udGFpbmVyIGxvZyAtLS0iCmRjIGxvZ3MgLS10YWls
+IDQwIG10IDI+JjEgfCB0YWlsIC00MCB8fCB0cnVlCmVjaG8gIiAgLS0tIG10LWRvY2tlci5sb2cg
+LS0tIgpkYyBleGVjIC1UIG10IHRhaWwgLTMwIC9ob21lL210L2xvZ3MvbXQtZG9ja2VyLmxvZyAy
+Pi9kZXYvbnVsbCB8fCB0cnVlCmV4aXQgMQo=
+B64_terminal_add_sh
+  chmod 755 "$APP_DIR/scripts/terminal-add.sh"
+
+  # --- terminal-remove.sh ---
+  base64 -d > "$APP_DIR/scripts/terminal-remove.sh" <<'B64_terminal_remove_sh'
+IyEvdXNyL2Jpbi9lbnYgYmFzaAojIHRlcm1pbmFsLXJlbW92ZS5zaCDigJQgc2FmZWx5IHJlbW92
+ZSBhIGR5bmFtaWMgTVQ0L01UNSB0ZXJtaW5hbCBpbnN0YW5jZQojIFVzYWdlOiB0ZXJtaW5hbC1y
+ZW1vdmUuc2ggPGlkPiBbLS1mb3JjZV0Kc2V0IC1ldW8gcGlwZWZhaWwKCkFQUF9ESVI9IiR7QVBQ
+X0RJUjotL29wdC9tdC1kb2NrZXJ9IgpDT01QT1NFX0ZJTEU9IiRBUFBfRElSL2RvY2tlci1jb21w
+b3NlLnltbCIKU1VQRVJWSVNPUl9DT05GPSIkQVBQX0RJUi9kb2NrZXIvc3VwZXJ2aXNvcmQuY29u
+ZiIKRU5WX0ZJTEU9IiRBUFBfRElSLy5lbnYiCgpMQU5HX1VJPSJlbiIKW1sgLXIgIiRBUFBfRElS
+Ly5sYW5nIiBdXSAmJiBMQU5HX1VJPSIkKDwiJEFQUF9ESVIvLmxhbmciKSIKW1sgIiRMQU5HX1VJ
+IiA9PSAicHQiIF1dIHx8IExBTkdfVUk9ImVuIgpMKCkgeyBpZiBbWyAiJExBTkdfVUkiID09ICJw
+dCIgXV07IHRoZW4gcHJpbnRmICclcycgIiQyIjsgZWxzZSBwcmludGYgJyVzJyAiJDEiOyBmaTsg
+fQoKbG9nKCkgeyBlY2hvICIkKGRhdGUgJyslWS0lbS0lZFQlSDolTTolUyV6JykgWyQxXSBbdGVy
+bWluYWwtcmVtb3ZlXSAkeyo6Mn0iOyB9CmRpZSgpIHsgbG9nIEVSUk9SICIkKiI7IGV4aXQgMTsg
+fQoKW1sgJEVVSUQgLWVxIDAgXV0gfHwgZGllICIkKEwgInJ1biBhcyByb290IiAiZXhlY3V0ZSBj
+b21vIHJvb3QiKSIKCklEPSIkezE6LX0iCkZPUkNFPTAKc2hpZnQgfHwgdHJ1ZQpmb3IgYSBpbiAi
+JEAiOyBkbwogIGNhc2UgIiRhIiBpbiAtLWZvcmNlKSBGT1JDRT0xIDs7IGVzYWMKZG9uZQoKW1sg
+LW4gIiRJRCIgXV0gfHwgZGllICIkKEwgInVzYWdlOiB0ZXJtaW5hbC1yZW1vdmUgPGlkPiBbLS1m
+b3JjZV0iICJ1c286IHRlcm1pbmFsLXJlbW92ZSA8aWQ+IFstLWZvcmNlXSIpIgpbWyAiJElEIiA9
+fiBebXRbNDVdW2EtejAtOV17MCwzfSQgXV0gfHwgZGllICIkKEwgImludmFsaWQgaWQ6ICRJRCAo
+ZXhwZWN0ZWQgbXQ0LCBtdDUsIG10NWIsIG10NGMsIOKApikiICJpZCBpbnbDoWxpZG86ICRJRCAo
+ZXNwZXJhZG8gbXQ0LCBtdDUsIG10NWIsIG10NGMsIOKApikiKSIKCiMgQmFzZSB0ZXJtaW5hbHMg
+cmVxdWlyZSAtLWZvcmNlCmlmIFtbICIkSUQiID09ICJtdDQiIHx8ICIkSUQiID09ICJtdDUiIF1d
+ICYmICgoIEZPUkNFID09IDAgKSk7IHRoZW4KICBkaWUgIiQoTCAicmVmdXNpbmcgdG8gcmVtb3Zl
+IGJhc2UgdGVybWluYWwgJyRJRCcgd2l0aG91dCAtLWZvcmNlIiAicmVjdXNhbmRvIHJlbW92ZXIg
+dGVybWluYWwgYmFzZSAnJElEJyBzZW0gLS1mb3JjZSIpIgpmaQoKY29udGFpbmVyX25hbWUoKSB7
+CiAgbG9jYWwgbj0iIgogIFtbIC1mICIkRU5WX0ZJTEUiIF1dICYmIG49IiQoZ3JlcCAtRSAnXkNP
+TlRBSU5FUl9OQU1FPScgIiRFTlZfRklMRSIgMj4vZGV2L251bGwgfCBoZWFkIC0xIHwgY3V0IC1k
+PSAtZjItIHwgdHIgLWQgJ1xyIicpIgogIHByaW50ZiAnJXMnICIke246LW10fSIKfQoKZGMoKSB7
+IGVudiAtdSBUWiBkb2NrZXIgY29tcG9zZSAtZiAiJENPTVBPU0VfRklMRSIgIiRAIjsgfQoKY29u
+dGFpbmVyX3J1bm5pbmcoKSB7CiAgW1sgIiQoZG9ja2VyIGluc3BlY3QgLWYgJ3t7LlN0YXRlLlJ1
+bm5pbmd9fScgIiQoY29udGFpbmVyX25hbWUpIiAyPi9kZXYvbnVsbCkiID09ICJ0cnVlIiBdXQp9
+CgpQUkVGSVhfRElSPSIkQVBQX0RJUi9kYXRhL3ByZWZpeC0kSUQiClZPTF9MSU5FPSIuL2RhdGEv
+cHJlZml4LSRJRDovaG9tZS9tdC9wcmVmaXgvJElEIgoKaWYgW1sgISAtZCAiJFBSRUZJWF9ESVIi
+IF1dICYmICEgZ3JlcCAtcUYgIiRWT0xfTElORSIgIiRDT01QT1NFX0ZJTEUiIDI+L2Rldi9udWxs
+ICYmICEgZ3JlcCAtcUYgIltwcm9ncmFtOiRJRF0iICIkU1VQRVJWSVNPUl9DT05GIiAyPi9kZXYv
+bnVsbDsgdGhlbgogIGxvZyBJTkZPICIkKEwgInRlcm1pbmFsICRJRCBub3QgZm91bmQ7IG5vdGhp
+bmcgdG8gZG8iICJ0ZXJtaW5hbCAkSUQgbsOjbyBlbmNvbnRyYWRvOyBuYWRhIGEgZmF6ZXIiKSIK
+ICBleGl0IDAKZmkKCmxvZyBJTkZPICIkKEwgInJlbW92aW5nIHRlcm1pbmFsICRJRCIgInJlbW92
+ZW5kbyB0ZXJtaW5hbCAkSUQiKSIKCiMgMSkgU3RvcCBwcm9ncmFtCmlmIGNvbnRhaW5lcl9ydW5u
+aW5nOyB0aGVuCiAgZGMgZXhlYyAtVCBtdCBtdC1zdiBzdG9wICIkSUQiID4vZGV2L251bGwgMj4m
+MSB8fCB0cnVlCiAgc2xlZXAgMgogIGRjIGV4ZWMgLVQgbXQgbXQtc3YgcmVtb3ZlICIkSUQiID4v
+ZGV2L251bGwgMj4mMSB8fCB0cnVlCmZpCgojIDIpIFJlbW92ZSBbcHJvZ3JhbTppZF0gZnJvbSBz
+dXBlcnZpc29yZC5jb25mIChpZGVtcG90ZW50KQppZiBbWyAtZiAiJFNVUEVSVklTT1JfQ09ORiIg
+XV0gJiYgZ3JlcCAtcUYgIltwcm9ncmFtOiRJRF0iICIkU1VQRVJWSVNPUl9DT05GIjsgdGhlbgog
+IGNwIC1hICIkU1VQRVJWSVNPUl9DT05GIiAiJFNVUEVSVklTT1JfQ09ORi5iYWsuJChkYXRlICsl
+WSVtJWQlSCVNJVMpIgogICMgRGVsZXRlIGZyb20gW3Byb2dyYW06SURdIHVwIHRvIChidXQgbm90
+IGluY2x1ZGluZykgdGhlIG5leHQgW3Byb2dyYW06XSBvciBFT0YKICBhd2sgLXYgaWQ9IiRJRCIg
+JwogICAgQkVHSU4geyBza2lwPTAgfQogICAgJDAgfiAiXlxcW3Byb2dyYW06IiBpZCAiXFxdIiB7
+IHNraXA9MTsgbmV4dCB9CiAgICBza2lwICYmICQwIH4gL15cW3Byb2dyYW06LyB7IHNraXA9MCB9
+CiAgICAhc2tpcCB7IHByaW50IH0KICAnICIkU1VQRVJWSVNPUl9DT05GIiA+ICIkU1VQRVJWSVNP
+Ul9DT05GLnRtcCIgJiYgbXYgIiRTVVBFUlZJU09SX0NPTkYudG1wIiAiJFNVUEVSVklTT1JfQ09O
+RiIKICBsb2cgSU5GTyAiJChMICJyZW1vdmVkIFtwcm9ncmFtOiRJRF0gZnJvbSBzdXBlcnZpc29y
+ZC5jb25mIiAicmVtb3ZpZG8gW3Byb2dyYW06JElEXSBkbyBzdXBlcnZpc29yZC5jb25mIikiCmZp
+CgojIDMpIFJlbW92ZSB2b2x1bWUgZnJvbSBkb2NrZXItY29tcG9zZS55bWwKVk9MVU1FX1JFTU9W
+RUQ9MAppZiBbWyAtZiAiJENPTVBPU0VfRklMRSIgXV0gJiYgZ3JlcCAtcUYgIiRWT0xfTElORSIg
+IiRDT01QT1NFX0ZJTEUiOyB0aGVuCiAgY3AgLWEgIiRDT01QT1NFX0ZJTEUiICIkQ09NUE9TRV9G
+SUxFLmJhay4kKGRhdGUgKyVZJW0lZCVIJU0lUykiCiAgZ3JlcCAtdkYgIiRWT0xfTElORSIgIiRD
+T01QT1NFX0ZJTEUiID4gIiRDT01QT1NFX0ZJTEUudG1wIiAmJiBtdiAiJENPTVBPU0VfRklMRS50
+bXAiICIkQ09NUE9TRV9GSUxFIgogIFZPTFVNRV9SRU1PVkVEPTEKICBsb2cgSU5GTyAiJChMICJy
+ZW1vdmVkIHZvbHVtZSBmcm9tIGRvY2tlci1jb21wb3NlLnltbCIgInZvbHVtZSByZW1vdmlkbyBk
+byBkb2NrZXItY29tcG9zZS55bWwiKSIKICBpZiAhIGRvY2tlciBjb21wb3NlIC1mICIkQ09NUE9T
+RV9GSUxFIiBjb25maWcgLXEgMj4vZGV2L251bGw7IHRoZW4KICAgIGRpZSAiJChMICJkb2NrZXIt
+Y29tcG9zZS55bWwgYmVjYW1lIGludmFsaWQgYWZ0ZXIgZWRpdDsgcmVzdG9yZSBmcm9tIC5iYWsi
+ICJkb2NrZXItY29tcG9zZS55bWwgZmljb3UgaW52w6FsaWRvOyByZXN0YXVyZSBvIC5iYWsiKSIK
+ICBmaQpmaQoKIyA0KSBEZWxldGUgcHJlZml4IGRhdGEKaWYgW1sgLWQgIiRQUkVGSVhfRElSIiBd
+XTsgdGhlbgogIHJtIC1yZiAtLW9uZS1maWxlLXN5c3RlbSAtLSAiJFBSRUZJWF9ESVIiCiAgbG9n
+IElORk8gIiQoTCAiZGVsZXRlZCAkUFJFRklYX0RJUiIgImFwYWdhZG8gJFBSRUZJWF9ESVIiKSIK
+ZmkKCiMgNSkgUmVjcmVhdGUgaWYgdm9sdW1lIGNoYW5nZWQgKHJlcXVpcmVkIGZvciBjb21wb3Nl
+IHZvbHVtZSByZW1vdmFsKQppZiAoKCBWT0xVTUVfUkVNT1ZFRCApKTsgdGhlbgogIGxvZyBJTkZP
+ICIkKEwgInJlY3JlYXRpbmcgY29udGFpbmVyICh2b2x1bWUgY2hhbmdlOyBub1ZOQyB3aWxsIGRy
+b3AgfjMwcykiICJyZWNyaWFuZG8gY29udGFpbmVyIChtdWRhbsOnYSBkZSB2b2x1bWU7IG5vVk5D
+IGNhaSB+MzBzKSIpIgogIGRjIHVwIC1kIC0tZm9yY2UtcmVjcmVhdGUgLS1yZW1vdmUtb3JwaGFu
+cyA+L2Rldi9udWxsIDI+JjEgfHwgZGllICIkKEwgImNvbXBvc2UgdXAgZmFpbGVkIiAiY29tcG9z
+ZSB1cCBmYWxob3UiKSIKICBzbGVlcCA1CmVsc2UKICBpZiBjb250YWluZXJfcnVubmluZzsgdGhl
+bgogICAgZGMgZXhlYyAtVCBtdCBtdC1zdiByZXJlYWQgPi9kZXYvbnVsbCAyPiYxIHx8IHRydWUK
+ICAgIGRjIGV4ZWMgLVQgbXQgbXQtc3YgdXBkYXRlID4vZGV2L251bGwgMj4mMSB8fCB0cnVlCiAg
+ZmkKZmkKCiMgNikgVmFsaWRhdGUgcmVtYWluaW5nIHRlcm1pbmFscyBzdGlsbCBSVU5OSU5HCmlm
+IGNvbnRhaW5lcl9ydW5uaW5nOyB0aGVuCiAgbG9jYWwgcmVtYWluaW5nCiAgd2hpbGUgSUZTPSBy
+ZWFkIC1yIC1kICcnIHJlbWFpbmluZzsgZG8KICAgIGxvY2FsIHJpZD0iJHtyZW1haW5pbmcjIyov
+cHJlZml4LX0iCiAgICBbWyAiJHJpZCIgPT0gIiRJRCIgXV0gJiYgY29udGludWUKICAgIGxvY2Fs
+IHN0CiAgICBzdD0iJChkYyBleGVjIC1UIG10IG10LXN2IHN0YXR1cyAiJHJpZCIgMj4vZGV2L251
+bGwgfCBoZWFkIC0xIHx8IHRydWUpIgogICAgaWYgW1sgIiRzdCIgIT0gKlJVTk5JTkcqICYmICIk
+c3QiICE9ICpTVEFSVElORyogXV07IHRoZW4KICAgICAgbG9nIFdBUk4gIiQoTCAiJHJpZCBzdGF0
+dXM6ICRzdCAoZXhwZWN0ZWQgUlVOTklORykiICIkcmlkIHN0YXR1czogJHN0IChlc3BlcmFkbyBS
+VU5OSU5HKSIpIgogICAgZWxzZQogICAgICBsb2cgSU5GTyAiJHJpZDogT0siCiAgICBmaQogIGRv
+bmUgPCA8KGZpbmQgIiRBUFBfRElSL2RhdGEiIC1tYXhkZXB0aCAxIC10eXBlIGQgLW5hbWUgJ3By
+ZWZpeC0qJyAtcHJpbnQwIDI+L2Rldi9udWxsKQpmaQoKbG9nIElORk8gIiQoTCAidGVybWluYWwg
+JElEIHJlbW92ZWQiICJ0ZXJtaW5hbCAkSUQgcmVtb3ZpZG8iKSIK
+B64_terminal_remove_sh
+  chmod 755 "$APP_DIR/scripts/terminal-remove.sh"
+
+  # --- terminal-list.sh ---
+  base64 -d > "$APP_DIR/scripts/terminal-list.sh" <<'B64_terminal_list_sh'
+IyEvdXNyL2Jpbi9lbnYgYmFzaAojIHRlcm1pbmFsLWxpc3Quc2gg4oCUIGxpc3QgYWxsIE1UNC9N
+VDUgdGVybWluYWwgaW5zdGFuY2VzCnNldCAtZXVvIHBpcGVmYWlsCgpBUFBfRElSPSIke0FQUF9E
+SVI6LS9vcHQvbXQtZG9ja2VyfSIKQ09NUE9TRV9GSUxFPSIkQVBQX0RJUi9kb2NrZXItY29tcG9z
+ZS55bWwiCkVOVl9GSUxFPSIkQVBQX0RJUi8uZW52IgoKTEFOR19VST0iZW4iCltbIC1yICIkQVBQ
+X0RJUi8ubGFuZyIgXV0gJiYgTEFOR19VST0iJCg8IiRBUFBfRElSLy5sYW5nIikiCltbICIkTEFO
+R19VSSIgPT0gInB0IiBdXSB8fCBMQU5HX1VJPSJlbiIKTCgpIHsgaWYgW1sgIiRMQU5HX1VJIiA9
+PSAicHQiIF1dOyB0aGVuIHByaW50ZiAnJXMnICIkMiI7IGVsc2UgcHJpbnRmICclcycgIiQxIjsg
+Zmk7IH0KCmNvbnRhaW5lcl9uYW1lKCkgewogIGxvY2FsIG49IiIKICBbWyAtZiAiJEVOVl9GSUxF
+IiBdXSAmJiBuPSIkKGdyZXAgLUUgJ15DT05UQUlORVJfTkFNRT0nICIkRU5WX0ZJTEUiIDI+L2Rl
+di9udWxsIHwgaGVhZCAtMSB8IGN1dCAtZD0gLWYyLSB8IHRyIC1kICdcciInKSIKICBwcmludGYg
+JyVzJyAiJHtuOi1tdH0iCn0KCmRjKCkgewogIGVudiAtdSBUWiBkb2NrZXIgY29tcG9zZSAtZiAi
+JENPTVBPU0VfRklMRSIgIiRAIgp9Cgpjb250YWluZXJfcnVubmluZygpIHsKICBsb2NhbCBjbjsg
+Y249IiQoY29udGFpbmVyX25hbWUpIgogIFtbICIkKGRvY2tlciBpbnNwZWN0IC1mICd7ey5TdGF0
+ZS5SdW5uaW5nfX0nICIkY24iIDI+L2Rldi9udWxsKSIgPT0gInRydWUiIF1dCn0KCiMgQ291bnQg
+RUFzIC8gaW5kaWNhdG9ycyAvIHNldHMgaW5zaWRlIGEgaG9zdCBwcmVmaXgKY291bnRfbXFsKCkg
+ewogIGxvY2FsIGhvc3RfcHJlZml4PSIkMSIgaWQ9IiQyIiBraW5kPSIkMyIKICBsb2NhbCBtYXJr
+ZXI9IiRob3N0X3ByZWZpeC8ubXRfZXhlX3BhdGgiIGV4ZV9jIGV4ZV9oIGRpciBtcWwKICBsb2Nh
+bCAtYSBwYXRzCiAgW1sgLXMgIiRtYXJrZXIiIF1dIHx8IHsgcHJpbnRmICcwJzsgcmV0dXJuOyB9
+CiAgZXhlX2M9IiQoPCIkbWFya2VyIikiCiAgZXhlX2M9IiR7ZXhlX2MvL1xcLy99IgogIGV4ZV9j
+PSIke2V4ZV9jI1tBLVphLXpdOn0iCiAgZXhlX2g9IiR7ZXhlX2MvIyIvaG9tZS9tdC9wcmVmaXgv
+JGlkIi8kaG9zdF9wcmVmaXh9IgogIFtbIC1mICIkZXhlX2giIF1dIHx8IHsgcHJpbnRmICcwJzsg
+cmV0dXJuOyB9CiAgZGlyPSIkKGRpcm5hbWUgIiRleGVfaCIpIgogIGlmIFtbICIkaWQiID09IG10
+NCogXV07IHRoZW4gbXFsPSJNUUw0IjsgZWxzZSBtcWw9Ik1RTDUiOyBmaQogIGNhc2UgIiRraW5k
+IiBpbgogICAgRXhwZXJ0cykKICAgICAgaWYgW1sgIiRpZCIgPT0gbXQ0KiBdXTsgdGhlbiBwYXRz
+PSgtaW5hbWUgJyouZXg0JyAtbyAtaW5hbWUgJyoubXE0JykKICAgICAgZWxzZSBwYXRzPSgtaW5h
+bWUgJyouZXg1JyAtbyAtaW5hbWUgJyoubXE1Jyk7IGZpCiAgICAgIGZpbmQgIiRkaXIvJG1xbC9F
+eHBlcnRzIiAtbWF4ZGVwdGggMSAtdHlwZSBmIFwoICIke3BhdHNbQF19IiBcKSAyPi9kZXYvbnVs
+bCB8IHdjIC1sCiAgICAgIDs7CiAgICBJbmRpY2F0b3JzKQogICAgICBpZiBbWyAiJGlkIiA9PSBt
+dDQqIF1dOyB0aGVuIHBhdHM9KC1pbmFtZSAnKi5leDQnIC1vIC1pbmFtZSAnKi5tcTQnKQogICAg
+ICBlbHNlIHBhdHM9KC1pbmFtZSAnKi5leDUnIC1vIC1pbmFtZSAnKi5tcTUnKTsgZmkKICAgICAg
+ZmluZCAiJGRpci8kbXFsL0luZGljYXRvcnMiIC1tYXhkZXB0aCAxIC10eXBlIGYgXCggIiR7cGF0
+c1tAXX0iIFwpIDI+L2Rldi9udWxsIHwgd2MgLWwKICAgICAgOzsKICAgIFByZXNldHMpCiAgICAg
+IGZpbmQgIiRkaXIvJG1xbC9QcmVzZXRzIiAtbWF4ZGVwdGggMSAtdHlwZSBmIC1pbmFtZSAnKi5z
+ZXQnIDI+L2Rldi9udWxsIHwgd2MgLWwKICAgICAgOzsKICAgICopIHByaW50ZiAnMCcgOzsKICBl
+c2FjCn0KCm1haW4oKSB7CiAgaWYgW1sgISAtZCAiJEFQUF9ESVIvZGF0YSIgXV07IHRoZW4KICAg
+IGVjaG8gIiQoTCAiTm8gZGF0YSBkaXJlY3RvcnkgKGJhc2Ugbm90IGluc3RhbGxlZCkuIiAiU2Vt
+IGRpcmV0w7NyaW8gZGF0YSAoYmFzZSBuw6NvIGluc3RhbGFkYSkuIikiCiAgICBleGl0IDEKICBm
+aQoKICBsb2NhbCBwcmVmaXhlcz0oKSBwIGlkIHRpcG8gc3RhdHVzIGV4ZSBzaXplIGVhcyBpbmRz
+IHNldHMKICB3aGlsZSBJRlM9IHJlYWQgLXIgLWQgJycgcDsgZG8KICAgIHByZWZpeGVzKz0oIiRw
+IikKICBkb25lIDwgPChmaW5kICIkQVBQX0RJUi9kYXRhIiAtbWF4ZGVwdGggMSAtdHlwZSBkIC1u
+YW1lICdwcmVmaXgtKicgLXByaW50MCAyPi9kZXYvbnVsbCB8IHNvcnQgLXopCgogIGlmICgoJHsj
+cHJlZml4ZXNbQF19ID09IDApKTsgdGhlbgogICAgZWNobyAiJChMICJObyB0ZXJtaW5hbCBwcmVm
+aXhlcyBmb3VuZC4iICJOZW5odW0gcHJlZml4byBkZSB0ZXJtaW5hbCBlbmNvbnRyYWRvLiIpIgog
+ICAgZXhpdCAwCiAgZmkKCiAgcHJpbnRmICclLThzICUtNnMgJS0xMnMgJS0xMHMgJThzICU1cyAl
+NXMgJTVzICAlc1xuJyBcCiAgICAiSUQiICJUWVBFIiAiU1RBVFVTIiAiU0laRSIgIkVBcyIgIklu
+ZCIgIlNldHMiICJFWEUiCiAgcHJpbnRmICclc1xuJyAiLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0t
+LS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0tLS0i
+CgogIGZvciBwIGluICIke3ByZWZpeGVzW0BdfSI7IGRvCiAgICBpZD0iJHtwIyMqL3ByZWZpeC19
+IgogICAgaWYgW1sgIiRpZCIgPT0gbXQ0KiBdXTsgdGhlbiB0aXBvPSJtdDQiOyBlbHNlIHRpcG89
+Im10NSI7IGZpCgogICAgc3RhdHVzPSLigJQiCiAgICBpZiBjb250YWluZXJfcnVubmluZzsgdGhl
+bgogICAgICBsb2NhbCBsaW5lCiAgICAgIGxpbmU9IiQoZGMgZXhlYyAtVCBtdCBtdC1zdiBzdGF0
+dXMgIiRpZCIgMj4vZGV2L251bGwgfCBoZWFkIC0xIHx8IHRydWUpIgogICAgICBjYXNlICIkbGlu
+ZSIgaW4KICAgICAgICAqUlVOTklORyopICBzdGF0dXM9IlJVTk5JTkciIDs7CiAgICAgICAgKlNU
+QVJUSU5HKikgc3RhdHVzPSJTVEFSVElORyIgOzsKICAgICAgICAqU1RPUFBFRCopICBzdGF0dXM9
+IlNUT1BQRUQiIDs7CiAgICAgICAgKkZBVEFMKikgICAgc3RhdHVzPSJGQVRBTCIgOzsKICAgICAg
+ICAqKSAgICAgICAgICBzdGF0dXM9IlVOS05PV04iIDs7CiAgICAgIGVzYWMKICAgIGVsc2UKICAg
+ICAgc3RhdHVzPSIoY29udGFpbmVyIG9mZikiCiAgICBmaQoKICAgIHNpemU9IiQoZHUgLXNoICIk
+cCIgMj4vZGV2L251bGwgfCBjdXQgLWYxIHx8IGVjaG8gJz8nKSIKICAgIGV4ZT0iIgogICAgaWYg
+W1sgLXMgIiRwLy5tdF9leGVfcGF0aCIgXV07IHRoZW4KICAgICAgZXhlPSIkKGJhc2VuYW1lICIk
+KDwiJHAvLm10X2V4ZV9wYXRoIikiKSIKICAgIGVsc2UKICAgICAgZXhlPSIobm90IGluc3RhbGxl
+ZCkiCiAgICBmaQoKICAgIGVhcz0iJChjb3VudF9tcWwgIiRwIiAiJGlkIiBFeHBlcnRzIHwgdHIg
+LWQgJyAnKSIKICAgIGluZHM9IiQoY291bnRfbXFsICIkcCIgIiRpZCIgSW5kaWNhdG9ycyB8IHRy
+IC1kICcgJykiCiAgICBzZXRzPSIkKGNvdW50X21xbCAiJHAiICIkaWQiIFByZXNldHMgfCB0ciAt
+ZCAnICcpIgoKICAgIHByaW50ZiAnJS04cyAlLTZzICUtMTJzICUtMTBzICU1cyAlNXMgJTVzICAl
+c1xuJyBcCiAgICAgICIkaWQiICIkdGlwbyIgIiRzdGF0dXMiICIkc2l6ZSIgIiRlYXMiICIkaW5k
+cyIgIiRzZXRzIiAiJGV4ZSIKICBkb25lCn0KCm1haW4gIiRAIgo=
+B64_terminal_list_sh
+  chmod 755 "$APP_DIR/scripts/terminal-list.sh"
+
+  # --- terminal-clean.sh ---
+  base64 -d > "$APP_DIR/scripts/terminal-clean.sh" <<'B64_terminal_clean_sh'
+IyEvdXNyL2Jpbi9lbnYgYmFzaAojIHRlcm1pbmFsLWNsZWFuLnNoIOKAlCBzZWxlY3RpdmVseSBy
+ZW1vdmUgRUFzIC8gaW5kaWNhdG9ycyAvIHNldHMgZnJvbSBhIHRlcm1pbmFsCiMgVXNhZ2U6IHRl
+cm1pbmFsLWNsZWFuLnNoIDxpZD4gWy0tZWFzXSBbLS1pbmRpY2F0b3JzXSBbLS1zZXRzXSBbLS1h
+bGxdIFstLXllc10Kc2V0IC1ldW8gcGlwZWZhaWwKCkFQUF9ESVI9IiR7QVBQX0RJUjotL29wdC9t
+dC1kb2NrZXJ9IgpDT01QT1NFX0ZJTEU9IiRBUFBfRElSL2RvY2tlci1jb21wb3NlLnltbCIKRU5W
+X0ZJTEU9IiRBUFBfRElSLy5lbnYiClJPQk9TX0RJUj0iIgpbWyAtZiAiJEFQUF9ESVIvLnJvYm9z
+X2RpciIgXV0gJiYgUk9CT1NfRElSPSIkKDwiJEFQUF9ESVIvLnJvYm9zX2RpciIpIgoKTEFOR19V
+ST0iZW4iCltbIC1yICIkQVBQX0RJUi8ubGFuZyIgXV0gJiYgTEFOR19VST0iJCg8IiRBUFBfRElS
+Ly5sYW5nIikiCltbICIkTEFOR19VSSIgPT0gInB0IiBdXSB8fCBMQU5HX1VJPSJlbiIKTCgpIHsg
+aWYgW1sgIiRMQU5HX1VJIiA9PSAicHQiIF1dOyB0aGVuIHByaW50ZiAnJXMnICIkMiI7IGVsc2Ug
+cHJpbnRmICclcycgIiQxIjsgZmk7IH0KCmxvZygpIHsgZWNobyAiJChkYXRlICcrJVktJW0tJWRU
+JUg6JU06JVMleicpIFskMV0gW3Rlcm1pbmFsLWNsZWFuXSAkeyo6Mn0iOyB9CmRpZSgpIHsgbG9n
+IEVSUk9SICIkKiI7IGV4aXQgMTsgfQoKW1sgJEVVSUQgLWVxIDAgXV0gfHwgZGllICIkKEwgInJ1
+biBhcyByb290IiAiZXhlY3V0ZSBjb21vIHJvb3QiKSIKCklEPSIkezE6LX0iCltbIC1uICIkSUQi
+IF1dIHx8IGRpZSAiJChMICJ1c2FnZTogdGVybWluYWwtY2xlYW4gPGlkPiBbLS1lYXNdIFstLWlu
+ZGljYXRvcnNdIFstLXNldHNdIFstLWFsbF0gWy0teWVzXSIgInVzbzogdGVybWluYWwtY2xlYW4g
+PGlkPiBbLi4uXSIpIgpbWyAiJElEIiA9fiBebXRbNDVdW2EtejAtOV17MCwzfSQgXV0gfHwgZGll
+ICIkKEwgImludmFsaWQgaWQ6ICRJRCIgImlkIGludsOhbGlkbzogJElEIikiCnNoaWZ0CgpET19F
+QVM9MCBET19JTkQ9MCBET19TRVRTPTAgWUVTPTAKd2hpbGUgKCgkIykpOyBkbwogIGNhc2UgIiQx
+IiBpbgogICAgLS1lYXMpIERPX0VBUz0xIDs7CiAgICAtLWluZGljYXRvcnN8LS1pbmRzKSBET19J
+TkQ9MSA7OwogICAgLS1zZXRzKSBET19TRVRTPTEgOzsKICAgIC0tYWxsKSBET19FQVM9MTsgRE9f
+SU5EPTE7IERPX1NFVFM9MSA7OwogICAgLS15ZXN8LXkpIFlFUz0xIDs7CiAgICAqKSBkaWUgIiQo
+TCAidW5rbm93biBvcHRpb246ICQxIiAib3DDp8OjbyBkZXNjb25oZWNpZGE6ICQxIikiIDs7CiAg
+ZXNhYwogIHNoaWZ0CmRvbmUKClBSRUZJWF9ESVI9IiRBUFBfRElSL2RhdGEvcHJlZml4LSRJRCIK
+W1sgLWQgIiRQUkVGSVhfRElSIiBdXSB8fCBkaWUgIiQoTCAicHJlZml4IG5vdCBmb3VuZDogJFBS
+RUZJWF9ESVIiICJwcmVmaXhvIG7Do28gZW5jb250cmFkbzogJFBSRUZJWF9ESVIiKSIKW1sgLXMg
+IiRQUkVGSVhfRElSLy5tdF9leGVfcGF0aCIgXV0gfHwgZGllICIkKEwgIiRJRCBpcyBub3QgZnVs
+bHkgaW5zdGFsbGVkICgubXRfZXhlX3BhdGggbWlzc2luZykiICIkSUQgbsOjbyBlc3TDoSBpbnN0
+YWxhZG8gcG9yIGNvbXBsZXRvICgubXRfZXhlX3BhdGggYXVzZW50ZSkiKSIKCmNvbnRhaW5lcl9u
+YW1lKCkgewogIGxvY2FsIG49IiIKICBbWyAtZiAiJEVOVl9GSUxFIiBdXSAmJiBuPSIkKGdyZXAg
+LUUgJ15DT05UQUlORVJfTkFNRT0nICIkRU5WX0ZJTEUiIDI+L2Rldi9udWxsIHwgaGVhZCAtMSB8
+IGN1dCAtZD0gLWYyLSB8IHRyIC1kICdcciInKSIKICBwcmludGYgJyVzJyAiJHtuOi1tdH0iCn0K
+ZGMoKSB7IGVudiAtdSBUWiBkb2NrZXIgY29tcG9zZSAtZiAiJENPTVBPU0VfRklMRSIgIiRAIjsg
+fQpjb250YWluZXJfcnVubmluZygpIHsKICBbWyAiJChkb2NrZXIgaW5zcGVjdCAtZiAne3suU3Rh
+dGUuUnVubmluZ319JyAiJChjb250YWluZXJfbmFtZSkiIDI+L2Rldi9udWxsKSIgPT0gInRydWUi
+IF1dCn0KCiMgUmVzb2x2ZSBob3N0IHBhdGggb2YgTVFMIGZvbGRlciBmcm9tIG1hcmtlcgptcWxf
+YmFzZSgpIHsKICBsb2NhbCBleGVfYyBleGVfaCBkaXIgbXFsCiAgZXhlX2M9IiQoPCIkUFJFRklY
+X0RJUi8ubXRfZXhlX3BhdGgiKSIKICBleGVfYz0iJHtleGVfYy8vXFwvL30iCiAgZXhlX2M9IiR7
+ZXhlX2MjW0EtWmEtel06fSIKICBleGVfaD0iJHtleGVfYy8jIi9ob21lL210L3ByZWZpeC8kSUQi
+LyRQUkVGSVhfRElSfSIKICBbWyAtZiAiJGV4ZV9oIiBdXSB8fCByZXR1cm4gMQogIGRpcj0iJChk
+aXJuYW1lICIkZXhlX2giKSIKICBpZiBbWyAiJElEIiA9PSBtdDQqIF1dOyB0aGVuIG1xbD0iTVFM
+NCI7IGVsc2UgbXFsPSJNUUw1IjsgZmkKICBwcmludGYgJyVzJyAiJGRpci8kbXFsIgp9CgpNUUw9
+IiQobXFsX2Jhc2UpIiB8fCBkaWUgIiQoTCAiY291bGQgbm90IHJlc29sdmUgTVFMIHBhdGggZm9y
+ICRJRCIgIm7Do28gZm9pIHBvc3PDrXZlbCByZXNvbHZlciBjYW1pbmhvIE1RTCBkZSAkSUQiKSIK
+CiMgQnVpbGQgZmlsZSBsaXN0cyAob25seSB0aGUgYWxsb3dlZCBleHRlbnNpb25zKSwgc29ydGVk
+IGJ5IG5hbWUKZGVjbGFyZSAtYSBGSUxFU19FQVM9KCkgRklMRVNfSU5EPSgpIEZJTEVTX1NFVFM9
+KCkKaWYgW1sgIiRJRCIgPT0gbXQ0KiBdXTsgdGhlbgogIHdoaWxlIElGUz0gcmVhZCAtciAtZCAn
+JyBmOyBkbyBGSUxFU19FQVMrPSgiJGYiKTsgZG9uZSBcCiAgICA8IDwoZmluZCAiJE1RTC9FeHBl
+cnRzIiAtbWF4ZGVwdGggMSAtdHlwZSBmIFwoIC1pbmFtZSAnKi5leDQnIC1vIC1pbmFtZSAnKi5t
+cTQnIFwpIC1wcmludDAgMj4vZGV2L251bGwgfCBzb3J0IC16KQogIHdoaWxlIElGUz0gcmVhZCAt
+ciAtZCAnJyBmOyBkbyBGSUxFU19JTkQrPSgiJGYiKTsgZG9uZSBcCiAgICA8IDwoZmluZCAiJE1R
+TC9JbmRpY2F0b3JzIiAtbWF4ZGVwdGggMSAtdHlwZSBmIFwoIC1pbmFtZSAnKi5leDQnIC1vIC1p
+bmFtZSAnKi5tcTQnIFwpIC1wcmludDAgMj4vZGV2L251bGwgfCBzb3J0IC16KQplbHNlCiAgd2hp
+bGUgSUZTPSByZWFkIC1yIC1kICcnIGY7IGRvIEZJTEVTX0VBUys9KCIkZiIpOyBkb25lIFwKICAg
+IDwgPChmaW5kICIkTVFML0V4cGVydHMiIC1tYXhkZXB0aCAxIC10eXBlIGYgXCggLWluYW1lICcq
+LmV4NScgLW8gLWluYW1lICcqLm1xNScgXCkgLXByaW50MCAyPi9kZXYvbnVsbCB8IHNvcnQgLXop
+CiAgd2hpbGUgSUZTPSByZWFkIC1yIC1kICcnIGY7IGRvIEZJTEVTX0lORCs9KCIkZiIpOyBkb25l
+IFwKICAgIDwgPChmaW5kICIkTVFML0luZGljYXRvcnMiIC1tYXhkZXB0aCAxIC10eXBlIGYgXCgg
+LWluYW1lICcqLmV4NScgLW8gLWluYW1lICcqLm1xNScgXCkgLXByaW50MCAyPi9kZXYvbnVsbCB8
+IHNvcnQgLXopCmZpCndoaWxlIElGUz0gcmVhZCAtciAtZCAnJyBmOyBkbyBGSUxFU19TRVRTKz0o
+IiRmIik7IGRvbmUgXAogIDwgPChmaW5kICIkTVFML1ByZXNldHMiIC1tYXhkZXB0aCAxIC10eXBl
+IGYgLWluYW1lICcqLnNldCcgLXByaW50MCAyPi9kZXYvbnVsbCB8IHNvcnQgLXopCgojIE9wdGlv
+bmFsOiBob3N0IEVBcy9zZXRzIGZvbGRlciAodGFnIHBhdGggaW4gbGlzdGluZykKaWYgW1sgLW4g
+IiRST0JPU19ESVIiICYmIC1kICIkUk9CT1NfRElSL3NldHMiIF1dOyB0aGVuCiAgd2hpbGUgSUZT
+PSByZWFkIC1yIC1kICcnIGY7IGRvIEZJTEVTX1NFVFMrPSgiJGYiKTsgZG9uZSBcCiAgICA8IDwo
+ZmluZCAiJFJPQk9TX0RJUi9zZXRzIiAtbWF4ZGVwdGggMSAtdHlwZSBmIC1pbmFtZSAnKi5zZXQn
+IC1wcmludDAgMj4vZGV2L251bGwgfCBzb3J0IC16KQpmaQoKIyBVbmlmaWVkIG51bWJlcmVkIGNh
+dGFsb2c6IENBVEFMT0dfUEFUSFtpXSAvIENBVEFMT0dfS0lORFtpXSAvIENBVEFMT0dfTEFCRUxb
+aV0KZGVjbGFyZSAtYSBDQVRBTE9HX1BBVEg9KCkgQ0FUQUxPR19LSU5EPSgpIENBVEFMT0dfTEFC
+RUw9KCkKX2FkZF9jYXQoKSB7CiAgbG9jYWwga2luZD0iJDEiIHBhdGg9IiQyIiBsYWJlbAogIGxh
+YmVsPSIkKGJhc2VuYW1lICIkcGF0aCIpIgogIGlmIFtbICIkcGF0aCIgPT0gIiRST0JPU19ESVIi
+L3NldHMvKiBdXTsgdGhlbgogICAgbGFiZWw9IiRsYWJlbCAgW2hvc3Qvc2V0c10iCiAgZWxpZiBb
+WyAiJHBhdGgiID09ICoiL1ByZXNldHMvIiogXV07IHRoZW4KICAgIGxhYmVsPSIkbGFiZWwgIFtQ
+cmVzZXRzXSIKICBlbGlmIFtbICIkcGF0aCIgPT0gKiIvRXhwZXJ0cy8iKiBdXTsgdGhlbgogICAg
+bGFiZWw9IiRsYWJlbCAgW0V4cGVydHNdIgogIGVsaWYgW1sgIiRwYXRoIiA9PSAqIi9JbmRpY2F0
+b3JzLyIqIF1dOyB0aGVuCiAgICBsYWJlbD0iJGxhYmVsICBbSW5kaWNhdG9yc10iCiAgZmkKICBD
+QVRBTE9HX1BBVEgrPSgiJHBhdGgiKQogIENBVEFMT0dfS0lORCs9KCIka2luZCIpCiAgQ0FUQUxP
+R19MQUJFTCs9KCIkbGFiZWwiKQp9Cgpmb3IgZiBpbiAke0ZJTEVTX0VBU1tAXSsiJHtGSUxFU19F
+QVNbQF19In07IGRvIF9hZGRfY2F0IGVhcyAiJGYiOyBkb25lCmZvciBmIGluICR7RklMRVNfSU5E
+W0BdKyIke0ZJTEVTX0lORFtAXX0ifTsgZG8gX2FkZF9jYXQgaW5kICIkZiI7IGRvbmUKZm9yIGYg
+aW4gJHtGSUxFU19TRVRTW0BdKyIke0ZJTEVTX1NFVFNbQF19In07IGRvIF9hZGRfY2F0IHNldHMg
+IiRmIjsgZG9uZQoKX3ByaW50X2NhdGFsb2coKSB7CiAgbG9jYWwgaSBraW5kIGxhc3Q9IiIgbj0k
+eyNDQVRBTE9HX1BBVEhbQF19CiAgaWYgKCggbiA9PSAwICkpOyB0aGVuCiAgICBlY2hvICIgICQo
+TCAiKGVtcHR5KSIgIih2YXppbykiKSIKICAgIHJldHVybgogIGZpCiAgZm9yICgoaT0wOyBpPG47
+IGkrKykpOyBkbwogICAga2luZD0iJHtDQVRBTE9HX0tJTkRbJGldfSIKICAgIGlmIFtbICIka2lu
+ZCIgIT0gIiRsYXN0IiBdXTsgdGhlbgogICAgICBsYXN0PSIka2luZCIKICAgICAgZWNobwogICAg
+ICBjYXNlICIka2luZCIgaW4KICAgICAgICBlYXMpICBlY2hvICIgICR7Q19CT0xEOi194pSA4pSA
+IEVBcyAoJHsjRklMRVNfRUFTW0BdfSkg4pSA4pSAJHtDX1JFU0VUOi19IiA7OwogICAgICAgIGlu
+ZCkgIGVjaG8gIiAgJHtDX0JPTEQ6LX3ilIDilIAgJChMICJJbmRpY2F0b3JzIiAiSW5kaWNhZG9y
+ZXMiKSAoJHsjRklMRVNfSU5EW0BdfSkg4pSA4pSAJHtDX1JFU0VUOi19IiA7OwogICAgICAgIHNl
+dHMpIGVjaG8gIiAgJHtDX0JPTEQ6LX3ilIDilIAgU2V0cyAoJHsjRklMRVNfU0VUU1tAXX0pIOKU
+gOKUgCR7Q19SRVNFVDotfSIgOzsKICAgICAgZXNhYwogICAgZmkKICAgIHByaW50ZiAnICAgICUz
+ZCkgJXNcbicgIiQoKGkrMSkpIiAiJHtDQVRBTE9HX0xBQkVMWyRpXX0iCiAgZG9uZQogIGVjaG8K
+fQoKIyBQYXJzZSBzZWxlY3Rpb24gc3RyaW5nOiBudW1iZXJzLCByYW5nZXMgKDEtNSksIGNvbW1h
+cywgImFsbCIsICJlYXMiLCAiaW5kIiwgInNldHMiCiMgV3JpdGVzIGluZGljZXMgKDAtYmFzZWQp
+IGludG8gU0VMRUNURUQgYXJyYXkKZGVjbGFyZSAtYSBTRUxFQ1RFRD0oKQpfcGFyc2Vfc2VsZWN0
+aW9uKCkgewogIGxvY2FsIHJhdz0iJDEiIHRva2VuIGEgYiBpIG49JHsjQ0FUQUxPR19QQVRIW0Bd
+fQogIFNFTEVDVEVEPSgpCiAgcmF3PSIke3JhdywsfSIKICByYXc9IiR7cmF3Ly8gL30iCiAgW1sg
+LXogIiRyYXciIF1dICYmIHJldHVybiAxCiAgaWYgW1sgIiRyYXciID09ICJhbGwiIHx8ICIkcmF3
+IiA9PSAidG9kb3MiIHx8ICIkcmF3IiA9PSAiKiIgXV07IHRoZW4KICAgIGZvciAoKGk9MDsgaTxu
+OyBpKyspKTsgZG8gU0VMRUNURUQrPSgiJGkiKTsgZG9uZQogICAgcmV0dXJuIDAKICBmaQogIElG
+Uz0nLCcgcmVhZCAtcmEgdG9rZW5zIDw8PCAiJHJhdyIKICBmb3IgdG9rZW4gaW4gIiR7dG9rZW5z
+W0BdfSI7IGRvCiAgICBbWyAteiAiJHRva2VuIiBdXSAmJiBjb250aW51ZQogICAgY2FzZSAiJHRv
+a2VuIiBpbgogICAgICBlYXN8ZXhwZXJ0c3xyb2Jvc3xyb2LDtHMpCiAgICAgICAgZm9yICgoaT0w
+OyBpPG47IGkrKykpOyBkbyBbWyAiJHtDQVRBTE9HX0tJTkRbJGldfSIgPT0gImVhcyIgXV0gJiYg
+U0VMRUNURUQrPSgiJGkiKTsgZG9uZQogICAgICAgIGNvbnRpbnVlIDs7CiAgICAgIGluZHxpbmRp
+Y2F0b3JzfGluZGljYWRvcmVzKQogICAgICAgIGZvciAoKGk9MDsgaTxuOyBpKyspKTsgZG8gW1sg
+IiR7Q0FUQUxPR19LSU5EWyRpXX0iID09ICJpbmQiIF1dICYmIFNFTEVDVEVEKz0oIiRpIik7IGRv
+bmUKICAgICAgICBjb250aW51ZSA7OwogICAgICBzZXRzfHNldHxwcmVzZXRzKQogICAgICAgIGZv
+ciAoKGk9MDsgaTxuOyBpKyspKTsgZG8gW1sgIiR7Q0FUQUxPR19LSU5EWyRpXX0iID09ICJzZXRz
+IiBdXSAmJiBTRUxFQ1RFRCs9KCIkaSIpOyBkb25lCiAgICAgICAgY29udGludWUgOzsKICAgIGVz
+YWMKICAgIGlmIFtbICIkdG9rZW4iID1+IF4oWzAtOV0rKS0oWzAtOV0rKSQgXV07IHRoZW4KICAg
+ICAgYT0iJHtCQVNIX1JFTUFUQ0hbMV19IjsgYj0iJHtCQVNIX1JFTUFUQ0hbMl19IgogICAgICAo
+KCBhID4gYiApKSAmJiB7IGxvY2FsIHQ9JGE7IGE9JGI7IGI9JHQ7IH0KICAgICAgZm9yICgoaT1h
+OyBpPD1iOyBpKyspKTsgZG8KICAgICAgICAoKCBpID49IDEgJiYgaSA8PSBuICkpICYmIFNFTEVD
+VEVEKz0oIiQoKGktMSkpIikKICAgICAgZG9uZQogICAgZWxpZiBbWyAiJHRva2VuIiA9fiBeWzAt
+OV0rJCBdXTsgdGhlbgogICAgICAoKCB0b2tlbiA+PSAxICYmIHRva2VuIDw9IG4gKSkgJiYgU0VM
+RUNURUQrPSgiJCgodG9rZW4tMSkpIikKICAgIGZpCiAgZG9uZQogICMgdW5pcXVlCiAgaWYgKCgk
+eyNTRUxFQ1RFRFtAXX0gPiAwKSk7IHRoZW4KICAgIG1hcGZpbGUgLXQgU0VMRUNURUQgPCA8KHBy
+aW50ZiAnJXNcbicgIiR7U0VMRUNURURbQF19IiB8IHNvcnQgLW51KQogIGZpCiAgKCgkeyNTRUxF
+Q1RFRFtAXX0gPiAwKSkKfQoKZGVjbGFyZSAtYSBUT19ERUxFVEU9KCkKCiMgTm9uLWludGVyYWN0
+aXZlIGZsYWdzOiB3aG9sZSBjYXRlZ29yaWVzCmlmICgoIERPX0VBUyB8fCBET19JTkQgfHwgRE9f
+U0VUUyApKTsgdGhlbgogICgoIERPX0VBUyApKSAgJiYgVE9fREVMRVRFKz0oIiR7RklMRVNfRUFT
+W0BdKyIke0ZJTEVTX0VBU1tAXX0ifSIpCiAgKCggRE9fSU5EICkpICAmJiBUT19ERUxFVEUrPSgi
+JHtGSUxFU19JTkRbQF0rIiR7RklMRVNfSU5EW0BdfSJ9IikKICAoKCBET19TRVRTICkpICYmIFRP
+X0RFTEVURSs9KCIke0ZJTEVTX1NFVFNbQF0rIiR7RklMRVNfU0VUU1tAXX0ifSIpCmVsc2UKICAj
+IEludGVyYWN0aXZlOiBzaG93IG51bWJlcmVkIGxpc3QgYW5kIGxldCB0aGUgdXNlciBwaWNrCiAg
+aWYgKCgkeyNDQVRBTE9HX1BBVEhbQF19ID09IDApKTsgdGhlbgogICAgbG9nIElORk8gIiQoTCAi
+bm90aGluZyB0byBkZWxldGUiICJuYWRhIGEgYXBhZ2FyIikiCiAgICBleGl0IDAKICBmaQogIGVj
+aG8KICBlY2hvICIgICQoTCAiRmlsZXMgb24gJElEIOKAlCBwaWNrIHdoYXQgdG8gZGVsZXRlOiIg
+IkFycXVpdm9zIGVtICRJRCDigJQgZXNjb2xoYSBvIHF1ZSBhcGFnYXI6IikiCiAgX3ByaW50X2Nh
+dGFsb2cKICBlY2hvICIgICQoTCAiSG93IHRvIHNlbGVjdDoiICJDb21vIHNlbGVjaW9uYXI6Iiki
+CiAgZWNobyAiICAgICQoTCAibnVtYmVyczogMSwzLDcgICAgcmFuZ2VzOiAxLTUgICAgY2F0ZWdv
+cmllczogZWFzIC8gaW5kIC8gc2V0cyAgICBhbGwiICJuw7ptZXJvczogMSwzLDcgICAgaW50ZXJ2
+YWxvczogMS01ICAgIGNhdGVnb3JpYXM6IGVhcyAvIGluZCAvIHNldHMgICAgYWxsIikiCiAgZWNo
+byAiICAgICQoTCAiRW50ZXIgPSBjYW5jZWwiICJFbnRlciA9IGNhbmNlbGFyIikiCiAgZWNobwog
+IHNlbD0iIgogIHJlYWQgLXJwICIgICQoTCAiU2VsZWN0aW9uIiAiU2VsZcOnw6NvIik6ICIgc2Vs
+IHx8IHRydWUKICBpZiBbWyAteiAiJHtzZWw6LX0iIF1dOyB0aGVuCiAgICBsb2cgSU5GTyAiJChM
+ICJjYW5jZWxsZWQiICJjYW5jZWxhZG8iKSIKICAgIGV4aXQgMAogIGZpCiAgaWYgISBfcGFyc2Vf
+c2VsZWN0aW9uICIkc2VsIjsgdGhlbgogICAgZGllICIkKEwgImludmFsaWQgc2VsZWN0aW9uIiAi
+c2VsZcOnw6NvIGludsOhbGlkYSIpIgogIGZpCiAgZm9yIGkgaW4gIiR7U0VMRUNURURbQF19Ijsg
+ZG8KICAgIFRPX0RFTEVURSs9KCIke0NBVEFMT0dfUEFUSFskaV19IikKICBkb25lCmZpCgppZiAo
+KCR7I1RPX0RFTEVURVtAXX0gPT0gMCkpOyB0aGVuCiAgbG9nIElORk8gIiQoTCAibm90aGluZyB0
+byBkZWxldGUiICJuYWRhIGEgYXBhZ2FyIikiCiAgZXhpdCAwCmZpCgplY2hvCmVjaG8gIiAgJChM
+ICJXaWxsIGRlbGV0ZSAkeyNUT19ERUxFVEVbQF19IGZpbGUocyk6IiAiVmFpIGFwYWdhciAkeyNU
+T19ERUxFVEVbQF19IGFycXVpdm8ocyk6IikiCmZvciBmIGluICIke1RPX0RFTEVURVtAXX0iOyBk
+bwogIGVjaG8gIiAgICAtICQoYmFzZW5hbWUgIiRmIikiCmRvbmUKZWNobwoKaWYgKCggWUVTID09
+IDAgKSk7IHRoZW4KICBhbnM9IiIKICByZWFkIC1ycCAiICAkKEwgIkNvbmZpcm0/IFt5L05dIiAi
+Q29uZmlybWFyPyBbcy9OXSIpICIgYW5zIHx8IHRydWUKICBhbnM9IiR7YW5zLCx9IgogIFtbICIk
+YW5zIiA9PSAieSIgfHwgIiRhbnMiID09ICJ5ZXMiIHx8ICIkYW5zIiA9PSAicyIgfHwgIiRhbnMi
+ID09ICJzaW0iIF1dIHx8IHsKICAgIGxvZyBJTkZPICIkKEwgImNhbmNlbGxlZCIgImNhbmNlbGFk
+byIpIjsgZXhpdCAwCiAgfQpmaQoKIyBTdG9wIHRlcm1pbmFsIChNVCBob2xkcyBsb2NrcykKaWYg
+Y29udGFpbmVyX3J1bm5pbmc7IHRoZW4KICBkYyBleGVjIC1UIG10IG10LXN2IHN0b3AgIiRJRCIg
+Pi9kZXYvbnVsbCAyPiYxIHx8IHRydWUKICBzbGVlcCAyCmZpCgpmb3IgZiBpbiAiJHtUT19ERUxF
+VEVbQF19IjsgZG8KICBpZiBbWyAtZiAiJGYiIF1dOyB0aGVuCiAgICBpZiBjb21tYW5kIC12IHJ1
+bnVzZXIgPi9kZXYvbnVsbCAyPiYxOyB0aGVuCiAgICAgIHJ1bnVzZXIgLXUgJyMxMDAwJyAtLSBy
+bSAtZiAtLSAiJGYiIDI+L2Rldi9udWxsIHx8IHJtIC1mIC0tICIkZiIKICAgIGVsc2UKICAgICAg
+cm0gLWYgLS0gIiRmIgogICAgZmkKICAgIGxvZyBJTkZPICJkZWxldGVkICQoYmFzZW5hbWUgIiRm
+IikiCiAgZmkKZG9uZQoKY2hvd24gLVIgMTAwMDoxMDAwICIkUFJFRklYX0RJUiIgMj4vZGV2L251
+bGwgfHwgdHJ1ZQoKIyBSZXN0YXJ0CmlmIGNvbnRhaW5lcl9ydW5uaW5nOyB0aGVuCiAgZGMgZXhl
+YyAtVCBtdCBtdC1zdiBzdGFydCAiJElEIiA+L2Rldi9udWxsIDI+JjEgfHwgdHJ1ZQogIHNsZWVw
+IDIKICBzdD0iJChkYyBleGVjIC1UIG10IG10LXN2IHN0YXR1cyAiJElEIiAyPi9kZXYvbnVsbCB8
+IGhlYWQgLTEgfHwgdHJ1ZSkiCiAgaWYgW1sgIiRzdCIgPT0gKlJVTk5JTkcqIHx8ICIkc3QiID09
+ICpTVEFSVElORyogXV07IHRoZW4KICAgIGxvZyBJTkZPICIkKEwgIiRJRCBpcyBiYWNrOiAkc3Qi
+ICIkSUQgdm9sdG91OiAkc3QiKSIKICBlbHNlCiAgICBsb2cgV0FSTiAiJChMICIkSUQgc3RhdHVz
+IGFmdGVyIHJlc3RhcnQ6ICRzdCIgIiRJRCBzdGF0dXMgYXDDs3MgcmVzdGFydDogJHN0IikiCiAg
+ZmkKZmkKCmxvZyBJTkZPICIkKEwgImNsZWFuIGZpbmlzaGVkICgkeyNUT19ERUxFVEVbQF19IGZp
+bGVzKSIgImxpbXBlemEgY29uY2x1w61kYSAoJHsjVE9fREVMRVRFW0BdfSBhcnF1aXZvcykiKSIK
+B64_terminal_clean_sh
+  chmod 755 "$APP_DIR/scripts/terminal-clean.sh"
+
+  return 0
+}
+
+# -----------------------------------------------------------------------------
+# Multi-terminal management / Gerenciamento multi-terminal
+# -----------------------------------------------------------------------------
+etapa_terminais_multi() {
+  need_base || { pause; return; }
+  ensure_terminal_scripts
+  local op rc tipo id
+  while true; do
+    title "$(T "Terminals (dynamic MT4/MT5)" "Terminais (MT4/MT5 dinâmicos)")"
+    painel; echo
+    echo "    1) $(T "Add terminal (MT4/MT5)" "Adicionar terminal (MT4/MT5)")"
+    echo "    2) $(T "Remove terminal" "Remover terminal")"
+    echo "    3) $(T "List terminals" "Listar terminais")"
+    echo "    4) $(T "Clean EAs / indicators / sets" "Limpar EAs / indicadores / sets")"
+    echo "    0) $(T "Back" "Voltar")"
+    echo
+    rc=0; ask op "  $(T "Option" "Opção") [0-4]: " || rc=$?
+    (( rc == 1 )) && return
+    (( rc == 2 )) && continue
+    case "$op" in
+      1)
+        echo
+        echo "    1) MT4"
+        echo "    2) MT5"
+        read -rp "  $(T "Type" "Tipo") [1-2]: " tipo || true
+        case "${tipo:-}" in
+          1) tipo=mt4 ;;
+          2) tipo=mt5 ;;
+          *) warn "$(T "invalid" "inválido")"; pause; continue ;;
+        esac
+        read -rp "  $(T "Optional id (Enter=auto)" "Id opcional (Enter=auto)"): " id || true
+        if [[ -n "$id" ]]; then
+          bash "$APP_DIR/scripts/terminal-add.sh" "$tipo" "$id" || true
+        else
+          bash "$APP_DIR/scripts/terminal-add.sh" "$tipo" || true
+        fi
+        ;;
+      2)
+        echo
+        bash "$APP_DIR/scripts/terminal-list.sh" 2>/dev/null || true
+        echo
+        read -rp "  $(T "Id to remove" "Id a remover"): " id || true
+        [[ -n "$id" ]] && bash "$APP_DIR/scripts/terminal-remove.sh" "$id" || true
+        ;;
+      3)
+        bash "$APP_DIR/scripts/terminal-list.sh" || true
+        ;;
+      4)
+        echo
+        bash "$APP_DIR/scripts/terminal-list.sh" 2>/dev/null || true
+        echo
+        read -rp "  $(T "Id to clean" "Id a limpar"): " id || true
+        [[ -n "$id" ]] && bash "$APP_DIR/scripts/terminal-clean.sh" "$id" || true
+        ;;
+      0) return ;;
+      *) warn "$(T "invalid option" "opção inválida")" ;;
+    esac
+    pause
+  done
+}
+
 # -----------------------------------------------------------------------------
 # Main menu / Menu principal
 # -----------------------------------------------------------------------------
@@ -2752,10 +3531,11 @@ menu() {
     echo "   ${C_BOLD}4)${C_RESET} $(T "Status & maintenance" "Status e manutenção") ${C_DIM}$(T "diagnostics, backups, logs, settings" "diagnóstico, backups, logs, ajustes")${C_RESET}"
     echo "   ${C_BOLD}5)${C_RESET} $(T "Operation                  " "Operação                   ") ${C_DIM}$(T "start / stop / restart" "iniciar / parar / reiniciar")${C_RESET}"
     echo "   ${C_BOLD}6)${C_RESET} $(T "How to access              " "Como acessar               ") ${C_DIM}$(T "VNC password and SSH tunnel" "senha VNC e túnel SSH")${C_RESET}"
+    echo "   ${C_BOLD}7)${C_RESET} $(T "Terminals (multi)          " "Terminais (multi)          ") ${C_DIM}$(T "add / remove / list / clean" "adicionar / remover / listar / limpar")${C_RESET}"
     echo "   ${C_BOLD}L)${C_RESET} Language / Idioma"
     echo "   ${C_BOLD}0)${C_RESET} $(T "Exit" "Sair")"
     echo
-    rc=0; ask opt "  $(T "Choose" "Escolha") [A,L,0-6]: " || rc=$?
+    rc=0; ask opt "  $(T "Choose" "Escolha") [A,L,0-7]: " || rc=$?
     if (( rc == 1 )); then exit 0; fi   # terminal closed / Ctrl+D: leave instead of spinning
     if (( rc == 2 )); then continue; fi # Ctrl+C: just redraw
     case "${opt,,}" in
@@ -2766,6 +3546,7 @@ menu() {
       4) etapa_manutencao ;;
       5) etapa_operacao ;;
       6) run_etapa etapa_acesso ;;
+      7) etapa_terminais_multi ;;
       l) run_etapa trocar_idioma ;;
       0|q|exit|sair) echo; info "$(T "Goodbye." "Até logo.")"; exit 0 ;;
       "") ;;
@@ -2813,7 +3594,27 @@ main() {
     backup)               need_base && fazer_backup ;;
     idioma|language|lang) escolher_idioma ;;
     warp)                 etapa_warp ;;
-    *) die "$(T "unknown command: $cmd (use: menu guided base terminals bots status backup language warp)" "comando desconhecido: $cmd (use: menu guiada base terminais robos status backup idioma warp)")" ;;
+    terminal-add|term-add)
+      need_base || exit 1
+      ensure_terminal_scripts
+      bash "$APP_DIR/scripts/terminal-add.sh" "${rest[@]:1}"
+      ;;
+    terminal-remove|term-remove)
+      need_base || exit 1
+      ensure_terminal_scripts
+      bash "$APP_DIR/scripts/terminal-remove.sh" "${rest[@]:1}"
+      ;;
+    terminal-list|term-list)
+      need_base || exit 1
+      ensure_terminal_scripts
+      bash "$APP_DIR/scripts/terminal-list.sh"
+      ;;
+    terminal-clean|term-clean)
+      need_base || exit 1
+      ensure_terminal_scripts
+      bash "$APP_DIR/scripts/terminal-clean.sh" "${rest[@]:1}"
+      ;;
+    *) die "$(T "unknown command: $cmd (use: menu guided base terminals bots status backup language warp terminal-add terminal-remove terminal-list terminal-clean)" "comando desconhecido: $cmd (use: menu guiada base terminais robos status backup idioma warp terminal-add terminal-remove terminal-list terminal-clean)")" ;;
   esac
 }
 
