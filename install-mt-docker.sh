@@ -56,8 +56,8 @@ APP_DIR="${APP_DIR:-/opt/mt-docker}"
 WARP_DIR="${WARP_DIR:-/opt/warp-data}"
 WARP_CONTAINER="cloudflare-warp"
 WARP_NETWORK="warp-data_default"
-WARP_IP_FALLBACK="172.19.0.2"
 WARP_PORT=1080
+SHOW_PASSWORD=0   # 1 = show the VNC password (--show-password)
 LANG_UI=""   # en | pt  (chosen on first run, saved in $APP_DIR/.lang)
 
 # T "english" "português"  → prints the string for the current UI language.
@@ -77,11 +77,17 @@ _load_env_file() {
     [[ -n "$f" && -r "$f" ]] || continue
     while IFS= read -r line || [[ -n "$line" ]]; do
       line="${line%$'\r'}"
-      [[ "$line" =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
-      k="${BASH_REMATCH[1]}"; v="${BASH_REMATCH[2]}"
+      [[ "$line" =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+      k="${BASH_REMATCH[2]}"; v="${BASH_REMATCH[3]}"
       case "$k" in SSH_PORT|ROBOS_DIR|BACKUP_DIR) ;; *) continue ;; esac
-      v="${v#\"}"; v="${v%\"}"; v="${v#\'}"; v="${v%\'}"
-      v="${v%$'\r'}"
+      # quoted value: keep what is inside the quotes (a trailing comment is dropped);
+      # unquoted: "#" starts a comment only after a space, as in docker compose
+      if [[ "$v" =~ ^\"([^\"]*)\"[[:space:]]*(#.*)?$ || "$v" =~ ^\'([^\']*)\'[[:space:]]*(#.*)?$ ]]; then
+        v="${BASH_REMATCH[1]}"
+      else
+        v="${v%%[[:space:]]#*}"
+        v="${v%"${v##*[![:space:]]}"}"
+      fi
       # "+x" tests "is set": a variable set to EMPTY on the command line also blocks .env (intentional)
       if [[ -z "${!k+x}" ]]; then printf -v "$k" '%s' "$v"; fi
     done < "$f"
@@ -103,6 +109,7 @@ SCRIPT_DIR="$(cd "$(dirname "$SELF")" && pwd)"
 # To move them: set ROBOS_DIR=/path and/or BACKUP_DIR=/path when running the script.
 # Pastas "EAs" e "backups": ficam dentro da pasta do projeto clonado (raiz do git) e são
 # lembradas em $APP_DIR/.robos_dir (usadas também pelo atalho "mt-menu").
+MIGRACOES_PENDENTES=()   # "old|new" folders that could not be migrated (shown by avisar_migracao)
 resolver_robos_dir() {
   local salvo="" base old_robos="" sb="" novo_b
   # BASE = the cloned project folder (git root of the script, or the script's own folder).
@@ -123,9 +130,12 @@ resolver_robos_dir() {
     # Versões antigas salvavam ".../robos" (às vezes no lugar errado, ex.: /home/robos).
     # Move uma vez para "<base>/EAs" e passa a usar essa.
     if [[ -n "$salvo" && "${salvo##*/}" == "robos" ]]; then
-      old_robos="$salvo"
-      if [[ ! -e "$base/EAs" ]] && { [[ ! -d "$salvo" ]] || mv "$salvo" "$base/EAs" 2>/dev/null; }; then
-        salvo="$base/EAs"
+      if [[ ! -d "$salvo" ]]; then                  # nothing left to move / nada a mover
+        old_robos="$salvo"; salvo="$base/EAs"
+      elif [[ ! -e "$base/EAs" ]] && mv "$salvo" "$base/EAs" 2>/dev/null; then
+        old_robos="$salvo"; salvo="$base/EAs"
+      else                                          # keep using the old folder / segue na antiga
+        MIGRACOES_PENDENTES+=("$salvo|$base/EAs")
       fi
     fi
     ROBOS_DIR="${salvo:-$base/EAs}"
@@ -135,8 +145,14 @@ resolver_robos_dir() {
   if [[ -z "${BACKUP_DIR:-}" ]]; then
     [[ -f "$APP_DIR/.backup_dir" ]] && sb="$(<"$APP_DIR/.backup_dir")"
     # carry the old backups folder along with the migrated bots folder
-    if [[ -n "$old_robos" && "$sb" == "$(dirname "$old_robos")/backups" && ! -e "$base/backups" ]]; then
-      mv "$sb" "$base/backups" 2>/dev/null && sb="$base/backups"
+    if [[ -n "$old_robos" && "$sb" == "$(dirname "$old_robos")/backups" && "$sb" != "$base/backups" ]]; then
+      if [[ ! -d "$sb" ]]; then
+        sb="$base/backups"
+      elif [[ ! -e "$base/backups" ]] && mv "$sb" "$base/backups" 2>/dev/null; then
+        sb="$base/backups"
+      else
+        MIGRACOES_PENDENTES+=("$sb|$base/backups")
+      fi
     fi
     novo_b="$(dirname "$ROBOS_DIR")/backups"
     BACKUP_DIR="${sb:-$novo_b}"
@@ -185,7 +201,13 @@ escolher_idioma() {
     echo "    1) English"
     echo "    2) Português (Brasil)"
     echo
-    read -rp "  [1-2] (Enter=$guess): " opt || true
+    local rc
+    while true; do
+      rc=0; opt=""
+      read -rp "  [1-2] (Enter=$guess): " opt || rc=$?
+      (( rc > 128 )) || break     # Ctrl+C: ask again, do not assume the default
+      echo
+    done
     case "${opt:-$guess}" in
       2) LANG_UI="pt" ;;
       *) LANG_UI="en" ;;
@@ -211,6 +233,7 @@ Comandos:
   status      status e diagnóstico
   backup      backup agora
   idioma      trocar o idioma
+  --show-password   mostra a senha VNC nas telas de acesso
   warp        gerenciar Cloudflare WARP
   terminal-add mt4|mt5 [id]   adicionar instância de terminal
   terminal-remove <id>        remover instância de terminal
@@ -232,6 +255,7 @@ Commands:
   status      status and diagnostics
   backup      backup now
   language    change the language
+  --show-password   show the VNC password on the access screens
   warp        manage Cloudflare WARP
   terminal-add mt4|mt5 [id]   add a terminal instance
   terminal-remove <id>        remove a terminal instance
@@ -300,6 +324,14 @@ badge() { # badge ok|warn|err|off "text"
 
 require_root() {
   [[ $EUID -eq 0 ]] || die "$(T "run as root: sudo bash $SELF" "execute como root: sudo bash $SELF")"
+}
+
+# Migration warnings are collected at startup (before the language is known)
+avisar_migracao() {
+  local m
+  for m in ${MIGRACOES_PENDENTES[@]+"${MIGRACOES_PENDENTES[@]}"}; do
+    warn "$(T "Could not move ${m%|*} to ${m#*|} (destination exists or no permission). Still using ${m%|*}." "Não foi possível mover ${m%|*} para ${m#*|} (o destino já existe ou falta permissão). Continuo usando ${m%|*}.")"
+  done
 }
 
 pause() {
@@ -409,8 +441,16 @@ detect_ssh_port() {
     [[ "$p" =~ ^[0-9]+$ ]] && { printf '%s' "$p"; return; }
   fi
   printf '22'
+  return 1   # guessed
 }
-SSH_PORT="$(detect_ssh_port)"
+SSH_PORT_INCERTA=0
+SSH_PORT="$(detect_ssh_port)" || SSH_PORT_INCERTA=1
+
+# Shown next to the commands that use the port (a warning at startup would be cleared away)
+avisar_porta_ssh() {
+  (( SSH_PORT_INCERTA )) || return 0
+  warn "$(T "Could not detect the SSH port; assuming 22. If yours differs, fix the command (or set SSH_PORT)." "Não consegui detectar a porta SSH; usando 22. Se a sua for outra, ajuste o comando (ou defina SSH_PORT).")"
+}
 
 server_ip() {
   local ip=""
@@ -520,11 +560,22 @@ wait_healthy() {
 warp_dc()      { env -u TZ docker compose -f "$WARP_DIR/docker-compose.yml" "$@"; }
 warp_running() { docker ps --format '{{.Names}}' 2>/dev/null | grep -qx "$WARP_CONTAINER"; }
 
-warp_ip() {
+warp_ip() { # prints the WARP container IP on $WARP_NETWORK; returns 1 (and prints nothing) if unknown
   local ip
   ip="$(docker inspect -f "{{with index .NetworkSettings.Networks \"$WARP_NETWORK\"}}{{.IPAddress}}{{end}}" \
         "$WARP_CONTAINER" 2>/dev/null || true)"
-  printf '%s' "${ip:-$WARP_IP_FALLBACK}"
+  if [[ -z "$ip" ]]; then
+    # second source: the network's own list of attached containers (IPv4Address is "a.b.c.d/nn")
+    ip="$(docker network inspect -f "{{range .Containers}}{{if eq .Name \"$WARP_CONTAINER\"}}{{.IPv4Address}}{{end}}{{end}}" \
+          "$WARP_NETWORK" 2>/dev/null || true)"
+    ip="${ip%%/*}"
+  fi
+  [[ -n "$ip" ]] || return 1
+  printf '%s' "$ip"
+}
+
+erro_sem_ip_warp() {
+  err "$(T "Could not find the IP of the WARP container on network $WARP_NETWORK. Is WARP running? (menu 4 → 9)" "Não encontrei o IP do container WARP na rede $WARP_NETWORK. O WARP está rodando? (menu 4 → 9)")"
 }
 
 url_instalador() {
@@ -578,7 +629,8 @@ EOF
   fi
   warp_conectar_mt
   if warp_testar; then
-    ok "$(T "WARP tunnel is up (container IP: $(warp_ip))" "Túnel WARP ativo (IP do container: $(warp_ip))")"
+    local ip; ip="$(warp_ip)" || ip="?"
+    ok "$(T "WARP tunnel is up (container IP: $ip)" "Túnel WARP ativo (IP do container: $ip)")"
   else
     warn "$(T "WARP container started, but the tunnel did not confirm (warp=on)." "Container WARP iniciou, mas o túnel não confirmou (warp=on).")"
   fi
@@ -615,9 +667,11 @@ _wine_proxy_set() {
   local en="$1" id="$2" pfx="/home/mt/prefix/$2"
   local key='HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
   [[ -f "$APP_DIR/data/prefix-$id/.mt_prefix_ready" ]] || return 0
+  local ip=""
+  if [[ "$en" == "1" ]]; then ip="$(warp_ip)" || { erro_sem_ip_warp; return 1; }; fi
   dc exec -T -e WINEPREFIX="$pfx" mt timeout 60 wine reg add "$key" /v ProxyEnable /t REG_DWORD /d "$en" /f >/dev/null 2>&1 || return 1
   if [[ "$en" == "1" ]]; then
-    dc exec -T -e WINEPREFIX="$pfx" mt timeout 60 wine reg add "$key" /v ProxyServer /t REG_SZ /d "socks5://$(warp_ip):$WARP_PORT" /f >/dev/null 2>&1 || return 1
+    dc exec -T -e WINEPREFIX="$pfx" mt timeout 60 wine reg add "$key" /v ProxyServer /t REG_SZ /d "socks5://$ip:$WARP_PORT" /f >/dev/null 2>&1 || return 1
   fi
   dc exec -T -e WINEPREFIX="$pfx" mt wineserver -k >/dev/null 2>&1 || true
 }
@@ -629,6 +683,7 @@ configurar_wine_proxy() {
     return 0
   fi
   container_running || { warn "$(T "Container is not running" "Container não está rodando")"; return 1; }
+  if [[ "$en" == "1" ]]; then warp_ip >/dev/null || { erro_sem_ip_warp; return 1; }; fi
   info "$(T "Configuring the proxy in the Wine registry..." "Configurando o proxy no registro do Wine...")"
   for id in mt4 mt5; do
     [[ -f "$APP_DIR/data/prefix-$id/.mt_prefix_ready" ]] || continue
@@ -641,17 +696,20 @@ configurar_wine_proxy() {
 }
 
 mostrar_instrucoes_proxy_gui() {
+  local addr
+  addr="$(warp_ip)" || { erro_sem_ip_warp; return 0; }
+  addr="$addr:$WARP_PORT"
   echo
-  echo "  ${C_BOLD}${C_YELLOW}⚠ AÇÃO NECESSÁRIA NA TELA DO NOVNC ⚠${C_RESET}"
+  echo "  ${C_BOLD}${C_YELLOW}${S_WARN} $(T "ACTION NEEDED ON THE NOVNC SCREEN" "AÇÃO NECESSÁRIA NA TELA DO NOVNC") ${S_WARN}${C_RESET}"
   rule
-  echo "  Se a janela ${C_BOLD}\"Proxy Server\"${C_RESET} aparecer no instalador do MT:"
+  echo "  $(T "If the \"Proxy Server\" window shows up in the MT installer:" "Se a janela \"Proxy Server\" aparecer no instalador do MT:")"
   echo
-  echo "    1. No campo ${C_BOLD}Server:${C_RESET} digite exatamente:  ${C_CYAN}$(warp_ip):$WARP_PORT${C_RESET}"
-  echo "    2. No menu à direita (que está em HTTP), mude para: ${C_CYAN}SOCKS5${C_RESET}"
-  echo "    3. ${C_BOLD}Login${C_RESET} e ${C_BOLD}Password${C_RESET}: deixe ${C_BOLD}vazios${C_RESET}"
-  echo "    4. Clique em ${C_BOLD}OK${C_RESET}."
+  echo "    1. $(T "In the Server field type exactly:" "No campo Server digite exatamente:")  ${C_CYAN}$addr${C_RESET}"
+  echo "    2. $(T "In the menu on the right (set to HTTP), switch to:" "No menu à direita (que está em HTTP), mude para:") ${C_CYAN}SOCKS5${C_RESET}"
+  echo "    3. $(T "Leave Login and Password empty." "Deixe Login e Password vazios.")"
+  echo "    4. $(T "Click OK." "Clique em OK.")"
   echo
-  echo "  ${C_DIM}(Se a janela não aparecer, o Wine aplicou o proxy sozinho. Ignore isso.)${C_RESET}"
+  echo "  ${C_DIM}$(T "(If the window does not show up, Wine applied the proxy by itself. Ignore this.)" "(Se a janela não aparecer, o Wine aplicou o proxy sozinho. Ignore isso.)")${C_RESET}"
   rule
   echo
 }
@@ -864,11 +922,17 @@ mostrar_acesso() {
   rule
   echo "  Container:   $cn"
   echo "  $(T "Timezone (TZ):" "Fuso (TZ):  ") ${tz:-?}"
-  echo "  $(T "VNC password:" "Senha VNC:   ") ${C_YELLOW}${pw:-$(T "(see .env)" "(veja .env)")}${C_RESET}"
+  if (( SHOW_PASSWORD )); then
+    echo "  $(T "VNC password:" "Senha VNC:   ") ${C_YELLOW}${pw:-$(T "(see .env)" "(veja .env)")}${C_RESET}"
+  else
+    echo "  $(T "VNC password:" "Senha VNC:   ") ******** ${C_DIM}($(T "hidden; reveal: menu 6 or --show-password" "oculta; para ver: menu 6 ou --show-password"))${C_RESET}"
+  fi
+  echo "  ${C_DIM}$(T "The password is stored in $ENV_FILE" "A senha fica em $ENV_FILE")${C_RESET}"
   echo
   echo "  $(T "noVNC is closed to the internet (127.0.0.1 only). To access it," "O noVNC fica fechado para a internet (só 127.0.0.1). Para acessar,")"
   echo "  $(T "open an SSH tunnel" "abra um túnel SSH") ${C_BOLD}$(T "on your computer" "no seu computador")${C_RESET} (Windows/Mac/Linux):"
   echo
+  avisar_porta_ssh
   echo "    ${C_CYAN}ssh -N -p $SSH_PORT -L 6080:127.0.0.1:6080 root@$ip${C_RESET}"
   echo
   echo "  $(T "and open in your browser:" "e abra no navegador:")"
@@ -878,9 +942,18 @@ mostrar_acesso() {
   echo "  ${C_DIM}$(T "Tip: keep the tunnel terminal open while you use noVNC." "Dica: o terminal do túnel precisa ficar aberto enquanto você usa o noVNC.")${C_RESET}"
 }
 
+# Asks before revealing. The caller declares "local SHOW_PASSWORD" so it does not stick.
+perguntar_senha() {
+  (( SHOW_PASSWORD )) && return 0
+  confirm "$(T "Show the VNC password on screen?" "Mostrar a senha VNC na tela?")" && SHOW_PASSWORD=1
+  return 0
+}
+
 # Clear the screen and show ONLY the access block, then wait for ENTER (Ctrl+C safe).
 # Limpa a tela e mostra SÓ o bloco de acesso, depois aguarda ENTER (seguro com Ctrl+C).
 mostrar_acesso_limpo() {
+  local SHOW_PASSWORD="$SHOW_PASSWORD"
+  perguntar_senha
   clear 2>/dev/null || true
   echo
   mostrar_acesso
@@ -954,16 +1027,40 @@ escolher_wine() {
   ok "Wine ${v%%~*} (WINE_BRANCH=$br, WINE_VERSION=$v)"
 }
 
+# chown only what is not 1000:1000 yet (Wine prefixes are large)
+garantir_dono() { find "$@" \( ! -uid 1000 -o ! -gid 1000 \) -exec chown -h 1000:1000 {} + 2>/dev/null || true; }
+
 # -----------------------------------------------------------------------------
 # Project file generation / Geração dos arquivos do projeto
 # -----------------------------------------------------------------------------
-# gerar_arquivos rewrites compose and supervisord.conf: put the extra terminals back
+# Validates a compose file of this project (VNC_PASSWORD is a dummy: .env may not exist yet)
+compose_valido() {
+  command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1 || return 0
+  env -u TZ VNC_PASSWORD=validation docker compose --project-directory "$APP_DIR" -f "$1" config -q
+}
+
+# gerar_arquivos rewrites compose and supervisord.conf: put the extra terminals back.
+# Works on copies and only replaces the real files after validation.
 reregistrar_terminais_extras() {
-  local id prio=70 compose="$APP_DIR/docker-compose.yml"
-  while IFS= read -r id; do
-    [[ "$id" =~ ^mt[45][a-z0-9]{1,3}$ ]] || continue
-    sed -i "/- \.\/data\/prefix-mt5:\/home/a\\      - ./data/prefix-$id:/home/mt/prefix/$id" "$compose"
-    cat >> "$APP_DIR/docker/supervisord.conf" <<EOF
+  local id prio=70 compose="$APP_DIR/docker-compose.yml" conf="$APP_DIR/docker/supervisord.conf"
+  cp "$compose" "$compose.tmp" && cp "$conf" "$conf.tmp" || return 1
+  local dir
+  while IFS= read -r dir; do
+    id="${dir##*/prefix-}"
+    [[ "$id" == "mt4" || "$id" == "mt5" ]] && continue   # already in the heredocs
+    if [[ ! "$id" =~ ^mt[45][a-z0-9]{1,12}$ ]]; then
+      warn "$(T "ignoring $dir: the name does not match mt4/mt5 + 1 to 12 letters or digits, so it is NOT registered as a terminal" "ignorando $dir: o nome não segue mt4/mt5 + 1 a 12 letras ou números, então NÃO é registrado como terminal")"
+      continue
+    fi
+    [[ -s "$dir/.mt_exe_path" ]] || continue             # not installed
+    grep -qF "./data/prefix-$id:" "$compose.tmp" \
+      || sed -i "/- \.\/data\/prefix-mt5:\/home/a\\      - ./data/prefix-$id:/home/mt/prefix/$id" "$compose.tmp"
+    if ! grep -qF "./data/prefix-$id:" "$compose.tmp"; then
+      warn "$(T "$id: could not add its volume to docker-compose.yml" "$id: não consegui adicionar o volume ao docker-compose.yml")"
+      continue
+    fi
+    grep -qF "[program:$id]" "$conf.tmp" && continue
+    cat >> "$conf.tmp" <<EOF
 
 [program:$id]
 command=/opt/mt/bin/run-terminal $id
@@ -981,7 +1078,15 @@ stdout_logfile=/dev/stdout
 stdout_logfile_maxbytes=0
 EOF
     prio=$((prio + 1))
-  done < <(terminais_instalados)
+  done < <(find "$APP_DIR/data" -maxdepth 1 -type d -name 'prefix-*' 2>/dev/null | sort)
+  if ! compose_valido "$compose.tmp"; then
+    rm -f "$compose.tmp" "$conf.tmp"
+    err "$(T "docker-compose.yml failed validation" "o docker-compose.yml não passou na validação")"
+    return 1
+  fi
+  # "cat >" keeps the inode (supervisord.conf is bind-mounted)
+  cat "$compose.tmp" > "$compose" && cat "$conf.tmp" > "$conf"
+  rm -f "$compose.tmp" "$conf.tmp"
 }
 
 gerar_arquivos() {
@@ -1001,8 +1106,8 @@ FROM ubuntu:22.04
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG WINE_BRANCH=stable
-# Pinned Wine version: the official MetaQuotes installer fails on Wine 11
-# ("A debugger has been found running"). Empty = always the latest.
+# Wine 10 is pinned and recommended: on Wine 11 the official MetaQuotes installer
+# may fail ("A debugger has been found running"). Empty = always the latest.
 ARG WINE_VERSION=10.0.0.0~jammy-1
 # Pin Winetricks to a tagged release for reproducible builds; update deliberately after testing.
 ARG WINETRICKS_VERSION=20260125
@@ -1181,6 +1286,17 @@ mem_limit_mb() {
   fi
 }
 
+# pgrep limited to THIS WINEPREFIX (exact match: the mt4 prefix must not match mt4b)
+prefix_pgrep() {
+  local name="$1" pid cwd
+  for pid in $(pgrep -fi "$name" 2>/dev/null || true); do
+    cwd="$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)"
+    [[ "$cwd" == "$WINEPREFIX" || "$cwd" == "$WINEPREFIX"/* ]] && return 0
+    grep -qzxF "WINEPREFIX=$WINEPREFIX" "/proc/$pid/environ" 2>/dev/null && return 0
+  done
+  return 1
+}
+
 load_terminal() {
   local default_deps="corefonts vcrun2019 winhttp gdiplus msxml6"
   local id="${1:-}"
@@ -1278,17 +1394,6 @@ ID="${1:?usage: run-terminal mt4|mt5}"
 load_terminal "$ID"
 COMP="run-$ID"
 WPID=""
-
-# pgrep limited to THIS WINEPREFIX (exact match: the mt4 prefix must not match mt4b)
-prefix_pgrep() {
-  local name="$1" pid cwd
-  for pid in $(pgrep -fi "$name" 2>/dev/null || true); do
-    cwd="$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)"
-    [[ "$cwd" == "$WINEPREFIX" || "$cwd" == "$WINEPREFIX"/* ]] && return 0
-    grep -qzxF "WINEPREFIX=$WINEPREFIX" "/proc/$pid/environ" 2>/dev/null && return 0
-  done
-  return 1
-}
 
 stop() {
   # Still waiting for the installation: nothing to shut down (and we must not
@@ -1391,17 +1496,6 @@ wineserver_kill_wait() {
   timeout 30 env WINEPREFIX="$WINEPREFIX" wineserver -w 2>/dev/null || true
 }
 
-# pgrep limited to THIS WINEPREFIX (exact match: the mt4 prefix must not match mt4b)
-prefix_pgrep() {
-  local name="$1" pid cwd
-  for pid in $(pgrep -fi "$name" 2>/dev/null || true); do
-    cwd="$(readlink -f "/proc/$pid/cwd" 2>/dev/null || true)"
-    [[ "$cwd" == "$WINEPREFIX" || "$cwd" == "$WINEPREFIX"/* ]] && return 0
-    grep -qzxF "WINEPREFIX=$WINEPREFIX" "/proc/$pid/environ" 2>/dev/null && return 0
-  done
-  return 1
-}
-
 cleanup() {
   rm -f "$RUNFLAG" "$INSTALLER"
   if ! prefix_pgrep "${MT_EXE_NAME:-terminal}"; then
@@ -1409,7 +1503,7 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
-trap 'log ERROR "$COMP" "$(L "failed at line $LINENO" "falha na linha $LINENO")"' ERR
+trap 'log ERROR "$COMP" "$(L "installation failed (see the messages above)" "a instalação falhou (veja as mensagens acima)")"' ERR
 
 LIMIT="$(mem_limit_mb)"
 (( LIMIT >= 600 )) || die "$COMP" "$(L "memory limit (${LIMIT}MB) < 600MB" "limite de memória (${LIMIT}MB) < 600MB")"
@@ -1665,9 +1759,24 @@ TOTAL_MB="$(awk '/^MemTotal:/{print int($2/1024)}' /proc/meminfo)"
 SWAP_MB="$(awk '/^SwapTotal:/{print int($2/1024)}' /proc/meminfo)"
 AVAIL_MB="$(awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo)"
 CORES="$(nproc)"
-if   (( TOTAL_MB <= 2048 )); then SWAP_TARGET=2048
-elif (( TOTAL_MB <= 4096 )); then SWAP_TARGET=1024
-else SWAP_TARGET=0; fi
+# Automatic sizing (512 MB to 16+ GB) / Dimensionamento automático
+RSS_PER_TERM=350          # MT5+Wine (worst case / pior caso)
+CONTAINER_BASE=200        # Xvfb+VNC+supervisor+wineserver
+TARGET_TERMS=5
+HOST_RESERVE=$(( TOTAL_MB * 20 / 100 ))
+(( HOST_RESERVE >= 256 )) || HOST_RESERVE=256
+CAPACITY_MB=$(( TOTAL_MB - HOST_RESERVE ))
+
+RSS_TARGET=$(( TARGET_TERMS * RSS_PER_TERM + CONTAINER_BASE ))
+if (( CAPACITY_MB >= RSS_TARGET + 512 )); then
+  SWAP_TARGET=1024
+else
+  SWAP_TARGET=$(( RSS_TARGET - CAPACITY_MB + 1024 ))
+fi
+DISK_FREE_MB="$(df -Pm / | awk 'NR==2{print $4}')"
+(( SWAP_TARGET <= DISK_FREE_MB / 4 )) || SWAP_TARGET=$(( DISK_FREE_MB / 4 ))
+(( SWAP_TARGET >= 1024 )) || SWAP_TARGET=1024
+(( SWAP_TARGET <= 4096 )) || SWAP_TARGET=4096
 log INFO "RAM=${TOTAL_MB}MB available=${AVAIL_MB}MB swap=${SWAP_MB}MB cpus=${CORES}"
 
 if (( AVAIL_MB < 800 )); then
@@ -1716,41 +1825,61 @@ if (( SWAP_TARGET > 0 && SWAP_MB < SWAP_TARGET - 100 )); then
   fi
 fi
 
-cat > /etc/sysctl.d/99-mt-docker.conf <<'SYS'
-vm.swappiness=20
+if   (( TOTAL_MB <= 1024 )); then SWAPPINESS=60
+elif (( TOTAL_MB <= 2048 )); then SWAPPINESS=40
+elif (( TOTAL_MB <= 4096 )); then SWAPPINESS=30
+else SWAPPINESS=20; fi
+cat > /etc/sysctl.d/99-mt-docker.conf <<SYS
+vm.swappiness=$SWAPPINESS
 vm.vfs_cache_pressure=50
 SYS
 sysctl -q -p /etc/sysctl.d/99-mt-docker.conf >/dev/null 2>&1 || log WARN "$(L "sysctl not applied" "sysctl não aplicado")"
 
-RESERVE=$(( TOTAL_MB * 15 / 100 )); (( RESERVE >= 200 )) || RESERVE=200
-MEM_MB=$(( TOTAL_MB - RESERVE ))
-(( MEM_MB >= 600 )) || log WARN "$(L "only ${MEM_MB}MB for the container" "só ${MEM_MB}MB para o container")"
-SWAP_ALLOW=$(( SWAP_MB > 2048 ? 2048 : SWAP_MB ))
-if (( SWAP_ALLOW == 0 )); then
-  SWAP_ALLOW=512
-  log WARN "$(L "host has no swap; memswap_limit will use +512 MB of headroom" "host sem swap; memswap_limit usará +512 MB de headroom")"
+MEM_MB=$CAPACITY_MB
+# mt-install refuses to run below 600MB: keep that floor (the rest goes to swap)
+(( MEM_MB >= 600 )) || MEM_MB=600
+MAX_CONTAINER_SWAP=$(( SWAP_TARGET * 3 / 4 ))
+MEMSWAP_MB=$(( MEM_MB + MAX_CONTAINER_SWAP ))
+
+USABLE_MB=$(( CAPACITY_MB + SWAP_TARGET ))
+TERM_CAP=$(( (USABLE_MB - CONTAINER_BASE) / RSS_PER_TERM ))
+(( TERM_CAP >= 1 )) || TERM_CAP=1
+(( TERM_CAP <= 5 )) || TERM_CAP=5
+MIN_PIDS=$(( TERM_CAP * 512 + 512 ))
+if (( TERM_CAP >= 4 )); then SHM=256; else SHM=128; fi
+
+# "comfortably" = fits in RAM alone (TERM_CAP above also counts swap)
+COMFORT=$(( (CAPACITY_MB - CONTAINER_BASE) / RSS_PER_TERM ))
+(( COMFORT >= 1 )) || COMFORT=1
+if (( COMFORT < 3 && TOTAL_MB <= 1024 )); then
+  log WARN "$(L "VPS ${TOTAL_MB}MB runs $COMFORT terminal(s) comfortably; 3+ requires 2GB+ RAM" "VPS ${TOTAL_MB}MB roda $COMFORT terminal(is) com conforto; 3+ requer 2GB+ de RAM")"
 fi
-MEMSWAP_MB=$(( MEM_MB + SWAP_ALLOW ))
-SHM=$(( TOTAL_MB <= 2048 ? 128 : 512 ))
 CPUS="$(LC_ALL=C awk -v n="$CORES" 'BEGIN{ if (n<=1) print "1.0"; else printf "%.1f", n-0.5 }')"
 
 mkdir -p "$APP_DIR"/data/{prefix-mt4,prefix-mt5,logs,installers}
-chown -R 1000:1000 "$APP_DIR/data"
+find "$APP_DIR/data" \( ! -uid 1000 -o ! -gid 1000 \) -exec chown -h 1000:1000 {} +
 chmod 700 "$APP_DIR"/data/prefix-mt4 "$APP_DIR"/data/prefix-mt5
 chmod 750 "$APP_DIR"/data/logs "$APP_DIR"/data/installers
 chmod 755 "$APP_DIR"/scripts/*.sh
 
 touch "$ENV_FILE"; chmod 600 "$ENV_FILE"
 
-get_kv()     { grep -E "^$1=" "$ENV_FILE" | head -n1 | cut -d= -f2- | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//" || true; }
-set_kv()     { if grep -qE "^$1=" "$ENV_FILE"; then sed -i "s|^$1=.*|$1=$2|" "$ENV_FILE"; else echo "$1=$2" >> "$ENV_FILE"; fi; }
+get_kv()     { grep -E "^$1=" "$ENV_FILE" | head -n1 | cut -d= -f2- | tr -d '\r' | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//" || true; }
+set_kv() {
+  if grep -qE "^$1=" "$ENV_FILE"; then
+    local esc; esc="$(printf '%s' "$2" | sed 's/[&|\\]/\\&/g')"   # escape & | \ for sed
+    sed -i "s|^$1=.*|$1=$esc|" "$ENV_FILE"
+  else
+    echo "$1=$2" >> "$ENV_FILE"
+  fi
+}
 default_kv() { grep -qE "^$1=" "$ENV_FILE" || echo "$1=$2" >> "$ENV_FILE"; }
 
 default_kv MEM_LIMIT "${MEM_MB}m"
 default_kv MEMSWAP_LIMIT "${MEMSWAP_MB}m"
 default_kv CPUS "$CPUS"
 default_kv SHM_SIZE "${SHM}m"
-default_kv PIDS_LIMIT 1024
+default_kv PIDS_LIMIT "$MIN_PIDS"
 default_kv IMAGE_NAME "mt-trader:local"
 default_kv CONTAINER_NAME "mt"
 default_kv TZ "America/Sao_Paulo"
@@ -1767,10 +1896,20 @@ set_kv MT_LANG "$LANG_UI"
 # win32 breaks 64-bit installers ("Bad EXE format"); win64 runs both
 [[ "$(get_kv MT4_ARCH)" == "win32" ]] && set_kv MT4_ARCH win64
 
-if [[ -z "$(get_kv VNC_PASSWORD)" ]]; then
+# VNC password: at least 8 characters, and only the first 8 count (x11vnc)
+VPW="$(get_kv VNC_PASSWORD)"
+if (( ${#VPW} < 8 )); then
+  [[ -z "$VPW" ]] || log WARN "$(L "VNC password shorter than 8 characters; generating a new one" "senha VNC com menos de 8 caracteres; gerando outra")"
   PW="$(head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | cut -c1-8)"
   set_kv VNC_PASSWORD "$PW"
-  log INFO "$(L "VNC password generated: $PW (WRITE IT DOWN NOW)" "senha VNC gerada: $PW (ANOTE AGORA)")"
+  log INFO "$(L "VNC password generated and saved in $ENV_FILE" "senha VNC gerada e salva em $ENV_FILE")"
+  # the password goes to the terminal only, never through log() or a redirected stdout
+  if { : > /dev/tty; } 2>/dev/null; then
+    echo "    $(L "VNC password (WRITE IT DOWN NOW)" "Senha VNC (ANOTE AGORA)"): $PW" > /dev/tty
+  fi
+elif (( ${#VPW} > 8 )) && [[ "${VPW:0:8}" =~ ^[A-Za-z0-9_.@+=-]{8}$ ]]; then
+  set_kv VNC_PASSWORD "${VPW:0:8}"
+  log INFO "$(L "VNC password trimmed to the 8 characters that are actually used" "senha VNC reduzida aos 8 caracteres que de fato valem")"
 else
   log INFO "$(L "existing VNC password kept" "senha VNC existente preservada")"
 fi
@@ -1815,7 +1954,14 @@ TARERR="$(mktemp)"
 cleanup() { [[ -z "${TMP_OUT:-}" ]] || rm -f -- "$TMP_OUT"; rm -f -- "$TARERR"; }
 trap cleanup EXIT INT TERM
 
-NEED="$(du -sm data 2>/dev/null | cut -f1 || true)"; NEED="${NEED:-0}"
+# Files can vanish while the terminals run, so du gets 3 attempts before giving up.
+NEED=""
+for attempt in 1 2 3; do
+  if NEED="$(du -sm data 2>/dev/null | cut -f1)"; then break; fi
+  NEED=""
+  if (( attempt < 3 )); then sleep 2; fi
+done
+[[ "$NEED" =~ ^[0-9]+$ ]] || { log ERROR "$(L "could not measure the size of data/ (du failed); backup cancelled" "não foi possível medir o tamanho de data/ (du falhou); backup cancelado")"; exit 1; }
 FREE="$(df -Pm "$DEST" | awk 'NR==2{print $4}')"; FREE="${FREE:-0}"
 # Worst-case archives can be close to the uncompressed size. Keep 128 MiB headroom.
 if (( FREE < NEED + 128 )); then
@@ -1922,7 +2068,7 @@ docker compose "${CARGS[@]}" logs --tail 80 >&2 || true
 exit 1
 EOF
 
-  reregistrar_terminais_extras
+  reregistrar_terminais_extras || return 1
 
   chmod 755 "$APP_DIR"/docker/bin/* "$APP_DIR"/scripts/*.sh
   chmod 644 "$APP_DIR"/docker/lib/common.sh "$APP_DIR"/docker/supervisord.conf \
@@ -1963,7 +2109,7 @@ etapa_instalar_base() {
 
   if ! command -v docker >/dev/null 2>&1; then
     run_spin "$(T "Installing Docker (get.docker.com)" "Instalando Docker (get.docker.com)")" /tmp/mt-docker-install.log \
-      bash -c 'set -euo pipefail; f="$(mktemp /tmp/get-docker.XXXXXX.sh)"; trap '''rm -f "$f"''' EXIT; curl -fsSL --retry 3 --connect-timeout 10 https://get.docker.com -o "$f"; test -s "$f"; sh -n "$f"; DEBIAN_FRONTEND=noninteractive sh "$f"' || return 1
+      bash -c 'set -euo pipefail; f="$(mktemp /tmp/get-docker.XXXXXX.sh)"; trap "rm -f \"\$f\"" EXIT; curl -fsSL --retry 3 --connect-timeout 10 https://get.docker.com -o "$f"; test -s "$f"; sh -n "$f"; DEBIAN_FRONTEND=noninteractive sh "$f"' || return 1
   fi
   command -v systemctl >/dev/null 2>&1 && systemctl enable --now docker >/dev/null 2>&1
   docker compose version >/dev/null 2>&1 || { err "$(T "Docker Compose v2 not found" "Docker Compose v2 não encontrado")"; return 1; }
@@ -1999,12 +2145,27 @@ etapa_instalar_base() {
   escolher_tz
   echo
   escolher_wine
+  # Wine 10 is recommended; Wine 11 builds, but the official installer may fail on it
+  if [[ "$(env_get WINE_VERSION)" == 11.* ]]; then
+    warn "$(T "With Wine 11 the official MetaQuotes installer may fail. If it does, run option 1 again and choose Wine 10." "Com o Wine 11 o instalador oficial da MetaQuotes pode falhar. Se falhar, rode a opção 1 de novo e escolha o Wine 10.")"
+  fi
   instalar_atalho
 
   echo
   cd "$APP_DIR" || return 1
-  run_spin "$(T "Building the Docker image (5–15 min the first time)" "Construindo imagem Docker (5–15 min na 1ª vez)")" "$APP_DIR/data/logs/host-build.log" \
-    bash -c "cd \"$APP_DIR\" && timeout 1800 env -u TZ docker compose --progress plain -f \"$COMPOSE_FILE\" build" || return 1
+  if ! run_spin "$(T "Building the Docker image (5–15 min the first time)" "Construindo imagem Docker (5–15 min na 1ª vez)")" "$APP_DIR/data/logs/host-build.log" \
+    bash -c "cd \"$APP_DIR\" && timeout 1800 env -u TZ docker compose --progress plain -f \"$COMPOSE_FILE\" build"; then
+    # otherwise .env keeps 11.x and every "base" run repeats the same failing build
+    if [[ "$(env_get WINE_VERSION)" == 11.* ]]; then
+      warn "$(T "Wine 11 build failed. Reverting to Wine 10..." "Build do Wine 11 falhou. Revertendo para Wine 10...")"
+      env_set WINE_VERSION "10.0.0.0~jammy-1"
+      env_set WINE_BRANCH "stable"
+      run_spin "$(T "Building the Docker image (5–15 min the first time)" "Construindo imagem Docker (5–15 min na 1ª vez)")" "$APP_DIR/data/logs/host-build.log" \
+        bash -c "cd \"$APP_DIR\" && timeout 1800 env -u TZ docker compose --progress plain -f \"$COMPOSE_FILE\" build" || return 1
+    else
+      return 1
+    fi
+  fi
   if ! dc up -d >"$APP_DIR/data/logs/host-up.log" 2>&1; then
     err "$(T "docker compose up failed:" "docker compose up falhou:")"
     tail -n 10 "$APP_DIR/data/logs/host-up.log" | sed 's/^/      /' >&2
@@ -2083,6 +2244,7 @@ instalar_terminal() { # instalar_terminal mt4|mt5 [--keep-stopped]
       local_inst="$APP_DIR/data/installers/${id}setup.exe"
     else
       warn "$(T "Download via WARP failed." "Download via WARP falhou.")"
+      env_set WARP_ENABLED false
       confirm "$(T "Try without WARP?" "Tentar sem WARP?")" || return 1
     fi
   fi
@@ -2121,6 +2283,8 @@ instalar_terminal() { # instalar_terminal mt4|mt5 [--keep-stopped]
         if (( rc != 0 )); then
           dc exec -T mt bash -c 'f=/tmp/mt-install.running; [[ -f "$f" ]] && { kill "$(cat "$f")" 2>/dev/null || true; rm -f "$f"; }' >/dev/null 2>&1 || true
         fi
+      else
+        env_set WARP_ENABLED false
       fi
     fi
   fi
@@ -2139,6 +2303,7 @@ instalar_terminal() { # instalar_terminal mt4|mt5 [--keep-stopped]
       warn "$(T "${id^^} finished with errors but marker exists; check logs" "${id^^} terminou com erros mas o marcador existe; veja os logs")"
     fi
   else
+    (( rc )) || rc=1
     err "$(T "${id^^} failed. Detailed log: $APP_DIR/data/logs/setup-$id.log" "${id^^} falhou. Log detalhado: $APP_DIR/data/logs/setup-$id.log")"
   fi
   return "$rc"
@@ -2251,7 +2416,7 @@ etapa_instalar_terminais() {
   need_base || return 1
 
   # the container runs as uid 1000; wrong ownership in data/ causes a restart loop
-  chown -R 1000:1000 "$APP_DIR/data" 2>/dev/null
+  garantir_dono "$APP_DIR/data"
   chmod 700 "$APP_DIR/data/prefix-mt4" "$APP_DIR/data/prefix-mt5" 2>/dev/null
 
   local acao
@@ -2285,12 +2450,14 @@ etapa_instalar_terminais() {
   # tunnel and watch noVNC without interrupting the guided flow (or any install).
   # Mostra o acesso ANTES da instalação longa para o usuário abrir o túnel SSH
   # e acompanhar pelo noVNC sem interromper a instalação guiada (ou qualquer instalação).
+  local SHOW_PASSWORD="$SHOW_PASSWORD"
+  perguntar_senha
   clear 2>/dev/null || true
   echo
   info "$(T "Open the SSH tunnel NOW if you want to watch the installer through noVNC. The install continues here; you do not need option 7." "Abra o túnel SSH AGORA se quiser acompanhar o instalador pelo noVNC. A instalação continua aqui; não precisa da opção 7.")"
   echo
   mostrar_acesso
-  aguardar_copia "$(T "Copy the tunnel command / password above (mouse select). Ctrl+C here does nothing — ENTER when ready to install." "Copie o comando do túnel / senha acima (selecione com o mouse). Ctrl+C aqui não faz nada — ENTER quando estiver pronto para instalar.")"
+  aguardar_copia "$(T "Copy the tunnel command above (mouse select). Ctrl+C here does nothing — ENTER when ready to install." "Copie o comando do túnel acima (selecione com o mouse). Ctrl+C aqui não faz nada — ENTER quando estiver pronto para instalar.")"
 
   echo
   echo "  ${C_BOLD}$(T "Which terminal to install?" "Qual terminal instalar?")${C_RESET} ${C_DIM}($(T "local installer in data/installers/ preferred; else MetaQuotes" "preferência: instalador local em data/installers/; senão MetaQuotes"))${C_RESET}"
@@ -2305,18 +2472,23 @@ etapa_instalar_terminais() {
     2) instalar_terminal mt5 ;;
     3)
       # Keep MT4 stopped while installing MT5 to avoid OOM on 1 GB VPS
-      instalar_terminal mt4 --keep-stopped
+      if ! instalar_terminal mt4 --keep-stopped; then
+        err "$(T "MT4 installation failed; MT5 was NOT installed. Fix MT4 and run option 3 again (or option 2 for MT5 only)." "A instalação do MT4 falhou; o MT5 NÃO foi instalado. Corrija o MT4 e rode a opção 3 de novo (ou a 2 só para o MT5).")"
+        [[ -s "$APP_DIR/data/prefix-mt4/.mt_exe_path" ]] && dc exec -T mt mt-sv start mt4 >/dev/null 2>&1
+        return 1
+      fi
       echo
       info "$(T "MT4 left stopped; waiting 20s then installing MT5..." "MT4 deixado parado; aguardando 20s e instalando MT5...")"
       sleep 20
-      instalar_terminal mt5 --keep-stopped
+      local rc5=0 t
+      instalar_terminal mt5 --keep-stopped || rc5=$?
       echo
-      info "$(T "Starting both terminals..." "Iniciando ambos os terminais...")"
-      local t
+      info "$(T "Starting the installed terminals..." "Iniciando os terminais instalados...")"
       for t in mt4 mt5; do
         [[ -s "$APP_DIR/data/prefix-$t/.mt_exe_path" ]] && dc exec -T mt mt-sv start "$t" >/dev/null 2>&1
       done
-      ok "$(T "MT4 and MT5 started (if installed)" "MT4 e MT5 iniciados (se instalados)")"
+      if (( rc5 )); then err "$(T "MT5 installation failed." "A instalação do MT5 falhou.")"; return "$rc5"; fi
+      ok "$(T "MT4 and MT5 started" "MT4 e MT5 iniciados")"
       ;;
     0) return 0 ;;
     *) warn "$(T "invalid option" "opção inválida")" ;;
@@ -2396,6 +2568,7 @@ etapa_instalar_robos() {
   echo "    ${C_CYAN}$ROBOS_DIR/MT5/Indicators${C_RESET}    ${C_DIM}$(T "MT5 indicators (.ex5)" "indicadores do MT5 (.ex5)")${C_RESET}"
   echo "    ${C_CYAN}$ROBOS_DIR/sets${C_RESET}              ${C_DIM}$(T ".set files (MT4 and MT5 in the same folder)" "arquivos .set (MT4 e MT5 na mesma pasta)")${C_RESET}"
   echo
+  avisar_porta_ssh
   echo "  ${C_DIM}$(T "From your PC:" "Do seu PC:") scp -P $SSH_PORT MyBot.ex5 root@$(server_ip):$ROBOS_DIR/MT5/Experts/${C_RESET}"
   echo
 
@@ -2653,21 +2826,32 @@ restaurar_backup() {
   warn "$(T "This REPLACES the current MT4/MT5 data (accounts, EAs, settings) with the backup's content." "Isso SUBSTITUI os dados atuais de MT4/MT5 (contas, EAs, configurações) pelo conteúdo do backup.")"
   confirm "$(T "Confirm restoring $(basename "$b")?" "Confirmar restauração de $(basename "$b")?")" || { info "$(T "cancelled" "cancelado")"; return 0; }
 
-  # Validate archive integrity and reject unsafe paths before extracting anything.
-  local tmp rollback member rel src dst rc=0
+  local tmp rc=0
   tmp="$(mktemp -d "$APP_DIR/data/.restore.XXXXXX")" || return 1
-  rollback="$tmp/rollback"
-  mkdir -p "$rollback"
+  RESTAURAR_MANTER_TMP=0
+  _restaurar_de "$b" "$tmp" || rc=$?
+  # single cleanup point for every exit of _restaurar_de
+  if (( RESTAURAR_MANTER_TMP )); then
+    err "$(T "The rollback was incomplete: your previous data is kept in $tmp/rollback" "O rollback ficou incompleto: seus dados anteriores estão em $tmp/rollback")"
+  else
+    rm -rf -- "$tmp"
+  fi
+  return "$rc"
+}
+
+_restaurar_de() { # _restaurar_de BACKUP TMPDIR  (restaurar_backup removes TMPDIR)
+  local b="$1" tmp="$2" rollback="$2/rollback" member rel src dst rc=0
+  mkdir -p "$rollback" || return 1
   if [[ -s "$b.sha256" ]]; then
     if ! (cd "$(dirname "$b")" && sha256sum -c "$(basename "$b").sha256") >/dev/null 2>&1; then
-      rm -rf -- "$tmp"; err "$(T "backup checksum failed; nothing was changed" "checksum do backup falhou; nada foi alterado")"; return 1
+      err "$(T "backup checksum failed; nothing was changed" "checksum do backup falhou; nada foi alterado")"; return 1
     fi
     ok "$(T "checksum OK" "checksum OK")"
   else
     warn "$(T "no .sha256 alongside the backup; continuing with archive checks only" "sem .sha256 ao lado do backup; seguindo só com checagens do arquivo")"
   fi
   if ! gzip -t "$b" || ! tar -tzf "$b" >/dev/null; then
-    rm -rf -- "$tmp"; err "$(T "backup is corrupt; nothing was changed" "backup corrompido; nada foi alterado")"; return 1
+    err "$(T "backup is corrupt; nothing was changed" "backup corrompido; nada foi alterado")"; return 1
   fi
   while IFS= read -r member; do
     # Only allow the expected prefix roots and known backup entries; reject absolute/traversal paths.
@@ -2679,25 +2863,25 @@ restaurar_backup() {
     esac
   done < <(tar -tzf "$b")
   if (( rc )) || ! tar -C "$tmp" -xzf "$b"; then
-    rm -rf -- "$tmp"; err "$(T "backup contains unsafe paths or failed extraction; nothing was changed" "backup contém caminhos inseguros ou falhou ao extrair; nada foi alterado")"; return 1
+    err "$(T "backup contains unsafe paths or failed extraction; nothing was changed" "backup contém caminhos inseguros ou falhou ao extrair; nada foi alterado")"; return 1
   fi
   # Snapshot every target entry that this archive will replace, so a failed copy can roll back.
-  local targets=() item prefix
+  local targets=() item prefix prefix_path
   for prefix_path in "$tmp"/prefix-*; do
     [[ -d "$prefix_path" ]] || continue
-    prefix="${prefix_path#$tmp/}"
+    prefix="${prefix_path#"$tmp"/}"
     for item in drive_c system.reg user.reg userdef.reg .mt_exe_path .mt_prefix_ready .deps dosdevices; do
       if [[ -e "$tmp/$prefix/$item" || -L "$tmp/$prefix/$item" ]]; then
         targets+=("$prefix/$item")
         if [[ -e "$APP_DIR/data/$prefix/$item" || -L "$APP_DIR/data/$prefix/$item" ]]; then
-          mkdir -p "$rollback/$prefix"
-          cp -a -- "$APP_DIR/data/$prefix/$item" "$rollback/$prefix/" || { rm -rf -- "$tmp"; err "$(T "could not create rollback snapshot; restore cancelled" "não foi possível criar snapshot de rollback; restauração cancelada")"; return 1; }
+          { mkdir -p "$rollback/$prefix" && cp -a -- "$APP_DIR/data/$prefix/$item" "$rollback/$prefix/"; } \
+            || { err "$(T "could not create rollback snapshot; restore cancelled" "não foi possível criar snapshot de rollback; restauração cancelada")"; return 1; }
         fi
       fi
     done
   done
-  if ((${#targets[@]} == 0)); then rm -rf -- "$tmp"; err "$(T "backup has no recognized MT4/MT5 data" "backup não contém dados MT4/MT5 reconhecidos")"; return 1; fi
-  dc stop >/dev/null 2>&1 || { rm -rf -- "$tmp"; err "$(T "could not stop container; restore cancelled" "não foi possível parar o container; restauração cancelada")"; return 1; }
+  if ((${#targets[@]} == 0)); then err "$(T "backup has no recognized MT4/MT5 data" "backup não contém dados MT4/MT5 reconhecidos")"; return 1; fi
+  dc stop >/dev/null 2>&1 || { err "$(T "could not stop container; restore cancelled" "não foi possível parar o container; restauração cancelada")"; return 1; }
   for rel in "${targets[@]}"; do
     src="$tmp/$rel"; dst="$APP_DIR/data/$rel"
     rm -rf -- "$dst"
@@ -2709,21 +2893,19 @@ restaurar_backup() {
     for rel in "${targets[@]}"; do
       dst="$APP_DIR/data/$rel"; src="$rollback/$rel"
       rm -rf -- "$dst"
-      if [[ -e "$src" || -L "$src" ]]; then mkdir -p "$(dirname "$dst")"; cp -a -- "$src" "$dst" || true; fi
+      if [[ -e "$src" || -L "$src" ]]; then mkdir -p "$(dirname "$dst")"; cp -a -- "$src" "$dst" || RESTAURAR_MANTER_TMP=1; fi
     done
-    rm -rf -- "$tmp"
     dc up -d >/dev/null 2>&1 || err "$(T "rollback finished but container did not restart; run docker compose up -d manually" "rollback concluído, mas container não reiniciou; execute docker compose up -d manualmente")"
     return 1
   fi
-  rm -rf -- "$tmp"
-  for _p in "$APP_DIR"/data/prefix-*; do
-    [[ -d "$_p" ]] || continue
-    chown -R 1000:1000 "$_p" 2>/dev/null || true
-    chmod 700 "$_p" 2>/dev/null || true
+  local p
+  for p in "$APP_DIR"/data/prefix-*; do
+    [[ -d "$p" ]] || continue
+    garantir_dono "$p"
+    chmod 700 "$p" 2>/dev/null || true
   done
   if dc up -d >/dev/null 2>&1; then ok "$(T "Backup restored and container started" "Backup restaurado e container iniciado")"; else err "$(T "backup restored but container failed to start; inspect docker compose logs" "backup restaurado, mas container não iniciou; verifique docker compose logs")"; return 1; fi
 }
-
 
 apagar_backups() {
   local bks=() b i=1 n keep
@@ -2881,7 +3063,7 @@ etapa_warp() {
     case "$op" in
       1) if warp_running; then
            if warp_testar; then ok "$(T "tunnel OK (warp=on)" "túnel OK (warp=on)")"; else warn "$(T "tunnel not confirmed" "túnel não confirmado")"; fi
-           echo "  WARP_ENABLED=$(env_get WARP_ENABLED)  IP=$(warp_ip)"
+           echo "  WARP_ENABLED=$(env_get WARP_ENABLED)  IP=$(warp_ip || T "unknown" "desconhecido")"
          else info "$(T "WARP is stopped" "WARP está parado")"; fi ;;
       2) iniciar_warp && configurar_wine_proxy 1 ;;
       3) if confirm "$(T "Disable WARP?" "Desativar o WARP?")"; then
@@ -2932,7 +3114,7 @@ etapa_guiada() {
   confirm "$(T "Start?" "Começar?")" || return 0
   etapa_instalar_base || { err "$(T "Base failed; stopping." "Base falhou; interrompendo.")"; return 1; }
   echo; read -rp "  $(T "ENTER to continue to MT4/MT5..." "ENTER para seguir ao MT4/MT5...")" _ || true
-  etapa_instalar_terminais
+  etapa_instalar_terminais || { err "$(T "Terminal installation failed; stopping." "Instalação dos terminais falhou; interrompendo.")"; return 1; }
   echo; read -rp "  $(T "ENTER to continue to bots/indicators..." "ENTER para seguir aos robôs/indicadores...")" _ || true
   etapa_instalar_robos
   echo
@@ -2986,278 +3168,288 @@ KC1mICIkQVBQX0RJUi9kb2NrZXItY29tcG9zZS53YXJwLWZ1bGwueW1sIikKICBmaQogIGVudiAt
 dSBUWiAtdSBNVF9WSUFfV0FSUCAtdSBXQVJQX0VOQUJMRUQgZG9ja2VyIGNvbXBvc2UgIiR7ZltA
 XX0iICIkQCIKfQpjb250YWluZXJfcnVubmluZygpIHsKICBbWyAiJChkb2NrZXIgaW5zcGVjdCAt
 ZiAne3suU3RhdGUuUnVubmluZ319JyAiJChjb250YWluZXJfbmFtZSkiIDI+L2Rldi9udWxsKSIg
-PT0gInRydWUiIF1dCn0KCiMgLS0tIFZhbGlkYXRlIGNvbW1vbi5zaCBzdXBwb3J0cyBkeW5hbWlj
-IGlkcyAtLS0KaWYgISBncmVwIC1xRSAnbXRbNDVdXFthLXowLTlcXScgIiRDT01NT05fU0giIDI+
-L2Rldi9udWxsOyB0aGVuCiAgIyBQYXRjaCBsb2FkX3Rlcm1pbmFsIHRvIGFjY2VwdCBtdDQqIC8g
-bXQ1KiBwYXR0ZXJucyBpZiBzdGlsbCB0aGUgb2xkIGZpeGVkIGNhc2UKICBpZiBncmVwIC1xICdj
-YXNlICIkezE6LX0iIGluJyAiJENPTU1PTl9TSCI7IHRoZW4KICAgIGxvZyBJTkZPICIkKEwgInVw
-ZGF0aW5nIGNvbW1vbi5zaCBmb3IgZHluYW1pYyB0ZXJtaW5hbCBpZHMiICJhdHVhbGl6YW5kbyBj
-b21tb24uc2ggcGFyYSBpZHMgZGluw6JtaWNvcyIpIgogICAgY3AgLWEgIiRDT01NT05fU0giICIk
-Q09NTU9OX1NILmJhay4kKGRhdGUgKyVZJW0lZCVIJU0lUykiCiAgICBweXRob24zIC0gIiRDT01N
-T05fU0giIDw8J1BZJwppbXBvcnQgcmUsIHN5cwpwYXRoID0gc3lzLmFyZ3ZbMV0Kc3JjID0gb3Bl
-bihwYXRoKS5yZWFkKCkKIyBSZXBsYWNlIHRoZSBmaXhlZCBtdDR8bXQ1IGNhc2Ugd2l0aCBwYXR0
-ZXJuIG1hdGNoaW5nCm9sZCA9IHJlLnNlYXJjaCgKICAgIHInbG9hZF90ZXJtaW5hbFwoXCkgXHsu
-Kj9NVF9NQVJLRVI9IlwkV0lORVBSRUZJWC9cLm10X2V4ZV9wYXRoIlxuXH0nLAogICAgc3JjLCBy
-ZS5TKQppZiBub3Qgb2xkOgogICAgc3lzLmV4aXQoMCkKbmV3ID0gcicnJ2xvYWRfdGVybWluYWwo
-KSB7CiAgbG9jYWwgZGVmYXVsdF9kZXBzPSJjb3JlZm9udHMgdmNydW4yMDE5IHdpbmh0dHAgZ2Rp
-cGx1cyBtc3htbDYiCiAgbG9jYWwgaWQ9IiR7MTotfSIKICBjYXNlICIkaWQiIGluCiAgICBtdDR8
-bXQ0W2EtejAtOV0qKQogICAgICBNVF9JRD0iJGlkIjsgTVRfTkFNRT0iTWV0YVRyYWRlciA0Ijsg
-TVRfQVJDSD0iJHtNVDRfQVJDSDotd2luNjR9IjsgTVRfRVhFX05BTUU9InRlcm1pbmFsLmV4ZSIK
-ICAgICAgTVRfVVJMPSJodHRwczovL2Rvd25sb2FkLm1xbDUuY29tL2Nkbi93ZWIvbWV0YXF1b3Rl
-cy5zb2Z0d2FyZS5jb3JwL210NC9tdDRvbGRzZXR1cC5leGUiCiAgICAgIE1UX0RFUFM9IiR7RUFf
-REVQU19NVDQ6LSRkZWZhdWx0X2RlcHN9IiA7OwogICAgbXQ1fG10NVthLXowLTldKikKICAgICAg
-TVRfSUQ9IiRpZCI7IE1UX05BTUU9Ik1ldGFUcmFkZXIgNSI7IE1UX0FSQ0g9IndpbjY0IjsgTVRf
-RVhFX05BTUU9InRlcm1pbmFsNjQuZXhlIgogICAgICBNVF9VUkw9Imh0dHBzOi8vZG93bmxvYWQu
-bXFsNS5jb20vY2RuL3dlYi9tZXRhcXVvdGVzLnNvZnR3YXJlLmNvcnAvbXQ1L210NXNldHVwLmV4
-ZSIKICAgICAgTVRfREVQUz0iJHtFQV9ERVBTX01UNTotJGRlZmF1bHRfZGVwc30iIDs7CiAgICAq
-KSBkaWUgbGliICIkKEwgImludmFsaWQgdGVybWluYWw6ICckezE6LX0nIiAidGVybWluYWwgaW52
-w6FsaWRvOiAnJHsxOi19JyIpIiA7OwogIGVzYWMKICBleHBvcnQgV0lORVBSRUZJWD0iL2hvbWUv
-bXQvcHJlZml4LyRNVF9JRCIKICBleHBvcnQgV0lORUFSQ0g9IiRNVF9BUkNIIgogIE1UX01BUktF
-Uj0iJFdJTkVQUkVGSVgvLm10X2V4ZV9wYXRoIgp9JycnCnNyYyA9IHNyY1s6b2xkLnN0YXJ0KCld
-ICsgbmV3ICsgc3JjW29sZC5lbmQoKTpdCm9wZW4ocGF0aCwgJ3cnKS53cml0ZShzcmMpClBZCiAg
-ZWxzZQogICAgZGllICIkKEwgImNvbW1vbi5zaCBkb2VzIG5vdCBzdXBwb3J0IGR5bmFtaWMgaWRz
-IGFuZCBjb3VsZCBub3QgYmUgcGF0Y2hlZCBhdXRvbWF0aWNhbGx5IiAiY29tbW9uLnNoIG7Do28g
-c3Vwb3J0YSBpZHMgZGluw6JtaWNvcyBlIG7Do28gcMO0ZGUgc2VyIGNvcnJpZ2lkbyBhdXRvbWF0
-aWNhbWVudGUiKSIKICBmaQpmaQoKIyAtLS0gRW5zdXJlIGJpbmQtbW91bnRzIGZvciBzdXBlcnZp
-c29yZC5jb25mIGFuZCBjb21tb24uc2ggKHBlcnNpc3QgYWNyb3NzIHJlY3JlYXRlKSAtLS0KZW5z
-dXJlX2JpbmRfbW91bnRzKCkgewogIGxvY2FsIGNoYW5nZWQ9MAogIGxvY2FsIGNvbmZfdm9sPSIu
-L2RvY2tlci9zdXBlcnZpc29yZC5jb25mOi9ldGMvc3VwZXJ2aXNvci9tdC5jb25mOnJvIgogIGxv
-Y2FsIGNvbW1vbl92b2w9Ii4vZG9ja2VyL2xpYi9jb21tb24uc2g6L29wdC9tdC9saWIvY29tbW9u
-LnNoOnJvIgogIGlmICEgZ3JlcCAtcUYgInN1cGVydmlzb3JkLmNvbmY6L2V0Yy9zdXBlcnZpc29y
-L210LmNvbmYiICIkQ09NUE9TRV9GSUxFIjsgdGhlbgogICAgY3AgLWEgIiRDT01QT1NFX0ZJTEUi
-ICIkQ09NUE9TRV9GSUxFLmJhay4kKGRhdGUgKyVZJW0lZCVIJU0lUykiCiAgICAjIEluc2VydCBh
-ZnRlciB0aGUgaW5zdGFsbGVycyB2b2x1bWUgbGluZQogICAgc2VkIC1pICIvaW5zdGFsbGVyczpc
-L2hvbWVcL210XC9pbnN0YWxsZXJzL2FcXCAgICAgIC0gJGNvbmZfdm9sXFxuICAgICAgLSAkY29t
-bW9uX3ZvbCIgIiRDT01QT1NFX0ZJTEUiCiAgICBjaGFuZ2VkPTEKICAgIGxvZyBJTkZPICIkKEwg
-ImFkZGVkIGJpbmQtbW91bnRzIGZvciBzdXBlcnZpc29yZC5jb25mIGFuZCBjb21tb24uc2giICJi
-aW5kLW1vdW50cyBkZSBzdXBlcnZpc29yZC5jb25mIGUgY29tbW9uLnNoIGFkaWNpb25hZG9zIiki
-CiAgZmkKICBpZiAoKCBjaGFuZ2VkICkpOyB0aGVuCiAgICBpZiAhIGRvY2tlciBjb21wb3NlIC1m
-ICIkQ09NUE9TRV9GSUxFIiBjb25maWcgLXEgMj4vZGV2L251bGw7IHRoZW4KICAgICAgZGllICIk
-KEwgImNvbXBvc2UgaW52YWxpZCBhZnRlciBiaW5kLW1vdW50IGVkaXQ7IHJlc3RvcmUgLmJhayIg
-ImNvbXBvc2UgaW52w6FsaWRvIGFww7NzIGVkacOnw6NvIGRlIGJpbmQtbW91bnQ7IHJlc3RhdXJl
-IG8gLmJhayIpIgogICAgZmkKICBmaQogIHJldHVybiAkY2hhbmdlZAp9CgojIC0tLSBHZW5lcmF0
-ZSBuZXh0IGlkIC0tLQpuZXh0X2lkKCkgewogIGxvY2FsIGJhc2U9IiQxIiAgIyBtdDQgb3IgbXQ1
-CiAgbG9jYWwgc3VmZml4IGxldHRlcnM9ImJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXoiIGkgYyBj
-YW5kCiAgIyBQcmVmZXIgc2luZ2xlIGxldHRlciB0aGVuIGRpZ2l0IGNvbWJvczsgc2tpcCB0aGUg
-YmFzZSBpdHNlbGYKICBmb3IgKChpPTA7IGk8JHsjbGV0dGVyc307IGkrKykpOyBkbwogICAgYz0i
-JHtsZXR0ZXJzOmk6MX0iCiAgICBjYW5kPSIke2Jhc2V9JHtjfSIKICAgIFtbIC1kICIkQVBQX0RJ
-Ui9kYXRhL3ByZWZpeC0kY2FuZCIgXV0gJiYgY29udGludWUKICAgIGdyZXAgLXFGICJbcHJvZ3Jh
-bTokY2FuZF0iICIkU1VQRVJWSVNPUl9DT05GIiAyPi9kZXYvbnVsbCAmJiBjb250aW51ZQogICAg
-cHJpbnRmICclcycgIiRjYW5kIgogICAgcmV0dXJuIDAKICBkb25lCiAgIyBmYWxsYmFjazogbXQ0
-YjIsIG10NWMzIOKApgogIGZvciAoKGk9MjsgaTw9OTk7IGkrKykpOyBkbwogICAgZm9yICgoaj0w
-OyBqPCR7I2xldHRlcnN9OyBqKyspKTsgZG8KICAgICAgYz0iJHtsZXR0ZXJzOmo6MX0iCiAgICAg
-IGNhbmQ9IiR7YmFzZX0ke2N9JHtpfSIKICAgICAgW1sgJHsjY2FuZH0gLWd0IDYgXV0gJiYgY29u
-dGludWUgICMga2VlcCB3aXRoaW4gezAsM30gZXh0cmEgY2hhcnMgYWZ0ZXIgbXQ0L210NQogICAg
-ICBbWyAtZCAiJEFQUF9ESVIvZGF0YS9wcmVmaXgtJGNhbmQiIF1dICYmIGNvbnRpbnVlCiAgICAg
-IGdyZXAgLXFGICJbcHJvZ3JhbTokY2FuZF0iICIkU1VQRVJWSVNPUl9DT05GIiAyPi9kZXYvbnVs
-bCAmJiBjb250aW51ZQogICAgICBwcmludGYgJyVzJyAiJGNhbmQiCiAgICAgIHJldHVybiAwCiAg
-ICBkb25lCiAgZG9uZQogIHJldHVybiAxCn0KCmlmIFtbIC1uICIkUkVRX0lEIiBdXTsgdGhlbgog
-IElEPSIkUkVRX0lEIgogIFtbICIkSUQiID1+IF5tdFs0NV1bYS16MC05XXswLDN9JCBdXSB8fCBk
-aWUgIiQoTCAiaW52YWxpZCBpZCAnJElEJyAocmVnZXg6IF5tdFs0NV1bYS16MC05XXswLDN9JCki
-ICJpZCBpbnbDoWxpZG8gJyRJRCciKSIKICAjIHRpcG8gbXVzdCBtYXRjaCBpZCBwcmVmaXgKICBp
-ZiBbWyAiJFRJUE8iID09ICJtdDQiICYmICIkSUQiICE9IG10NCogXV07IHRoZW4gZGllICIkKEwg
-ImlkICRJRCBpcyBub3QgYW4gbXQ0IGlkIiAiaWQgJElEIG7Do28gw6kgbXQ0IikiOyBmaQogIGlm
-IFtbICIkVElQTyIgPT0gIm10NSIgJiYgIiRJRCIgIT0gbXQ1KiBdXTsgdGhlbiBkaWUgIiQoTCAi
-aWQgJElEIGlzIG5vdCBhbiBtdDUgaWQiICJpZCAkSUQgbsOjbyDDqSBtdDUiKSI7IGZpCmVsc2UK
-ICBJRD0iJChuZXh0X2lkICIkVElQTyIpIiB8fCBkaWUgIiQoTCAiY291bGQgbm90IGFsbG9jYXRl
-IGEgZnJlZSBpZCBmb3IgJFRJUE8iICJuw6NvIGZvaSBwb3Nzw612ZWwgYWxvY2FyIHVtIGlkIGxp
-dnJlIHBhcmEgJFRJUE8iKSIKZmkKCkJBU0VfSUQ9IiRUSVBPIiAgICMgbXQ0IG9yIG10NSDigJQg
-c291cmNlIG9mIFByb2dyYW0gRmlsZXMgY29weQpQUkVGSVhfRElSPSIkQVBQX0RJUi9kYXRhL3By
-ZWZpeC0kSUQiCkJBU0VfUFJFRklYPSIkQVBQX0RJUi9kYXRhL3ByZWZpeC0kQkFTRV9JRCIKVk9M
-X0xJTkU9Ii4vZGF0YS9wcmVmaXgtJElEOi9ob21lL210L3ByZWZpeC8kSUQiCgpsb2cgSU5GTyAi
-JChMICJ0YXJnZXQgaWQ6ICRJRCAodHlwZSAkVElQTywgYmFzZSAkQkFTRV9JRCkiICJpZCBhbHZv
-OiAkSUQgKHRpcG8gJFRJUE8sIGJhc2UgJEJBU0VfSUQpIikiCgojIERpc2sgY2hlY2s6IG5lZWQg
-fjIgR0IgZnJlZQpGUkVFX0dCPSIkKGRmIC1CRyAtLW91dHB1dD1hdmFpbCAiJEFQUF9ESVIiIDI+
-L2Rldi9udWxsIHwgYXdrICdOUj09Mntnc3ViKC9bXjAtOV0vLCIiLCQxKTsgcHJpbnQgJDErMH0n
-KSIKaWYgW1sgLW4gIiRGUkVFX0dCIiAmJiAiJEZSRUVfR0IiICE9ICIwIiBdXSAmJiAoKCBGUkVF
-X0dCIDwgMiApKTsgdGhlbgogIGRpZSAiJChMICJub3QgZW5vdWdoIGRpc2sgc3BhY2U6ICR7RlJF
-RV9HQn1HQiBmcmVlIChuZWVkIOKJpSAyR0IpIiAiZXNwYcOnbyBlbSBkaXNjbyBpbnN1ZmljaWVu
-dGU6ICR7RlJFRV9HQn1HQiBsaXZyZXMgKHByZWNpc2Eg4omlIDJHQikiKSIKZmkKCiMgUkFNIGhl
-dXJpc3RpYwpOX1RFUk09IiQoZmluZCAiJEFQUF9ESVIvZGF0YSIgLW1heGRlcHRoIDEgLXR5cGUg
-ZCAtbmFtZSAncHJlZml4LSonIDI+L2Rldi9udWxsIHwgd2MgLWwpIgpOX1RFUk09JCgoTl9URVJN
-ICsgMSkpCk1FTV9MSU1JVF9SQVc9IiQoZ3JlcCAtRSAnXk1FTV9MSU1JVD0nICIkRU5WX0ZJTEUi
-IDI+L2Rldi9udWxsIHwgaGVhZCAtMSB8IGN1dCAtZD0gLWYyLSB8IHRyIC1kICdccicgfHwgdHJ1
-ZSkiCk1FTV9MSU1JVF9SQVc9IiR7TUVNX0xJTUlUX1JBVyNcIn0iOyBNRU1fTElNSVRfUkFXPSIk
-e01FTV9MSU1JVF9SQVclXCJ9IgpNRU1fTElNSVRfUkFXPSIke01FTV9MSU1JVF9SQVcjXCd9Ijsg
-TUVNX0xJTUlUX1JBVz0iJHtNRU1fTElNSVRfUkFXJVwnfSIKTUVNX01CPSIke01FTV9MSU1JVF9S
-QVclbX0iCk1FTV9NQj0iJHtNRU1fTUIlTX0iCk1FTV9NQj0iJHtNRU1fTUIlJVteMC05XSp9IiAg
-ICMga2VlcCBvbmx5IGxlYWRpbmcgZGlnaXRzCmlmIFtbICIkTUVNX01CIiA9fiBeWzAtOV0rJCBd
-XSAmJiAoKCBNRU1fTUIgPCA1MDAgKiBOX1RFUk0gKSk7IHRoZW4KICB3YXJuICIkKEwgIk1FTV9M
-SU1JVD0ke01FTV9MSU1JVF9SQVd9IG1heSBiZSBsb3cgZm9yICROX1RFUk0gdGVybWluYWxzIChy
-dWxlIG9mIHRodW1iOiDiiaU1MDBtIGVhY2gpLiBDb25zaWRlciByYWlzaW5nIGl0IGluIC5lbnYu
-IiAiTUVNX0xJTUlUPSR7TUVNX0xJTUlUX1JBV30gcG9kZSBzZXIgYmFpeG8gcGFyYSAkTl9URVJN
-IHRlcm1pbmFpcyAocmVncmE6IOKJpTUwMG0gY2FkYSkuIENvbnNpZGVyZSBhdW1lbnRhciBubyAu
-ZW52LiIpIgpmaQoKIyBJZGVtcG90ZW5jeTogaWYgZnVsbHkgaW50YWN0LCBleGl0IHN1Y2Nlc3MK
-aWYgW1sgLXMgIiRQUkVGSVhfRElSLy5tdF9leGVfcGF0aCIgJiYgLWYgIiRQUkVGSVhfRElSLy5t
-dF9wcmVmaXhfcmVhZHkiIF1dOyB0aGVuCiAgbG9jYWxfZXhlX2hvc3Q9IiIKICBleGVfYz0iJCg8
-IiRQUkVGSVhfRElSLy5tdF9leGVfcGF0aCIpIgogIGV4ZV9jPSIke2V4ZV9jLy9cXC8vfSI7IGV4
-ZV9jPSIke2V4ZV9jI1tBLVphLXpdOn0iCiAgbG9jYWxfZXhlX2hvc3Q9IiR7ZXhlX2MvIyIvaG9t
-ZS9tdC9wcmVmaXgvJElEIi8kUFJFRklYX0RJUn0iCiAgaWYgW1sgLWYgIiRsb2NhbF9leGVfaG9z
-dCIgXV07IHRoZW4KICAgIG9rICIkKEwgIiRJRCBhbHJlYWR5IGluc3RhbGxlZCBhbmQgaW50YWN0
-OyBub3RoaW5nIHRvIGRvIiAiJElEIGrDoSBpbnN0YWxhZG8gZSDDrW50ZWdybzsgbmFkYSBhIGZh
-emVyIikiCiAgICAjIEVuc3VyZSBzdXBlcnZpc29yZCBrbm93cyBhYm91dCBpdAogICAgaWYgY29u
-dGFpbmVyX3J1bm5pbmc7IHRoZW4KICAgICAgaWYgISBncmVwIC1xRiAiW3Byb2dyYW06JElEXSIg
-IiRTVVBFUlZJU09SX0NPTkYiOyB0aGVuCiAgICAgICAgd2FybiAiJChMICJwcm9ncmFtIGJsb2Nr
-IG1pc3Npbmc7IHdpbGwgcmVwYWlyIHN1cGVydmlzb3JkIGVudHJ5IiAiYmxvY28gZG8gcHJvZ3Jh
-bWEgYXVzZW50ZTsgdm91IHJlcGFyYXIgYSBlbnRyYWRhIGRvIHN1cGVydmlzb3JkIikiCiAgICAg
-IGVsc2UKICAgICAgICBkYyBleGVjIC1UIG10IG10LXN2IHN0YXJ0ICIkSUQiID4vZGV2L251bGwg
-Mj4mMSB8fCB0cnVlCiAgICAgICAgZXhpdCAwCiAgICAgIGZpCiAgICBlbHNlCiAgICAgIGV4aXQg
-MAogICAgZmkKICBmaQpmaQoKIyBCYXNlIHRlcm1pbmFsIG11c3QgZXhpc3QgKHdlIGNvcHkgUHJv
-Z3JhbSBGaWxlcyBmcm9tIGl0KQppZiBbWyAhIC1zICIkQkFTRV9QUkVGSVgvLm10X2V4ZV9wYXRo
-IiBdXTsgdGhlbgogIGRpZSAiJChMICJiYXNlIHRlcm1pbmFsICRCQVNFX0lEIGlzIG5vdCBpbnN0
-YWxsZWQuIEluc3RhbGwgaXQgZmlyc3QgKG1lbnUgb3B0aW9uIDIpLiIgInRlcm1pbmFsIGJhc2Ug
-JEJBU0VfSUQgbsOjbyBlc3TDoSBpbnN0YWxhZG8uIEluc3RhbGUgcHJpbWVpcm8gKG9ww6fDo28g
-MiBkbyBtZW51KS4iKSIKZmkKCmNvbnRhaW5lcl9ydW5uaW5nIHx8IGRpZSAiJChMICJjb250YWlu
-ZXIgaXMgbm90IHJ1bm5pbmc7IHN0YXJ0IGl0IGZpcnN0IiAiY29udGFpbmVyIG7Do28gZXN0w6Eg
-cm9kYW5kbzsgaW5pY2llLW8gcHJpbWVpcm8iKSIKCiMgQmluZC1tb3VudHMgKG1heSB0cmlnZ2Vy
-IGEgcmVjcmVhdGUgbGF0ZXIpCk5FRURfUkVDUkVBVEU9MAppZiBlbnN1cmVfYmluZF9tb3VudHM7
-IHRoZW4gTkVFRF9SRUNSRUFURT0xOyBmaQoKIyAtLS0gMSkgQ3JlYXRlIGhvc3QgcHJlZml4IGRp
-ciAtLS0KbWtkaXIgLXAgIiRQUkVGSVhfRElSIgpjaG93biAxMDAwOjEwMDAgIiRQUkVGSVhfRElS
-IgpjaG1vZCA3MDAgIiRQUkVGSVhfRElSIgpvayAiJChMICJjcmVhdGVkICRQUkVGSVhfRElSIiAi
-Y3JpYWRvICRQUkVGSVhfRElSIikiCgojIC0tLSAyKSBBZGQgdm9sdW1lIHRvIGNvbXBvc2UgKGlk
-ZW1wb3RlbnQpIC0tLQppZiAhIGdyZXAgLXFGICIkVk9MX0xJTkUiICIkQ09NUE9TRV9GSUxFIjsg
-dGhlbgogIGNwIC1hICIkQ09NUE9TRV9GSUxFIiAiJENPTVBPU0VfRklMRS5iYWsuJChkYXRlICsl
-WSVtJWQlSCVNJVMpIgogICMgSW5zZXJ0IGFmdGVyIHRoZSBsYXN0IHByZWZpeCB2b2x1bWUgb3Ig
-YWZ0ZXIgaW5zdGFsbGVycwogIGlmIGdyZXAgLXEgJ3ByZWZpeC1tdCcgIiRDT01QT1NFX0ZJTEUi
-OyB0aGVuCiAgICAjIGFwcGVuZCBhZnRlciB0aGUgbGFzdCAuL2RhdGEvcHJlZml4LSBsaW5lIGlu
-c2lkZSB2b2x1bWVzCiAgICBhd2sgLXYgbGluZT0iICAgICAgLSAkVk9MX0xJTkUiICcKICAgICAg
-L3ByZWZpeC0uKjpcL2hvbWVcL210XC9wcmVmaXhcLy8geyBsYXN0PU5SIH0KICAgICAgeyBsaW5l
-c1tOUl09JDAgfQogICAgICBFTkQgewogICAgICAgIGZvciAoaT0xOyBpPD1OUjsgaSsrKSB7CiAg
-ICAgICAgICBwcmludCBsaW5lc1tpXQogICAgICAgICAgaWYgKGk9PWxhc3QpIHByaW50IGxpbmUK
-ICAgICAgICB9CiAgICAgIH0KICAgICcgIiRDT01QT1NFX0ZJTEUiID4gIiRDT01QT1NFX0ZJTEUu
-dG1wIiAmJiBtdiAiJENPTVBPU0VfRklMRS50bXAiICIkQ09NUE9TRV9GSUxFIgogIGVsc2UKICAg
-IHNlZCAtaSAiL2luc3RhbGxlcnM6XC9ob21lXC9tdFwvaW5zdGFsbGVycy9hXFwgICAgICAtICRW
-T0xfTElORSIgIiRDT01QT1NFX0ZJTEUiCiAgZmkKICBpZiAhIGRvY2tlciBjb21wb3NlIC1mICIk
-Q09NUE9TRV9GSUxFIiBjb25maWcgLXEgMj4vZGV2L251bGw7IHRoZW4KICAgIGRpZSAiJChMICJj
-b21wb3NlIGludmFsaWQgYWZ0ZXIgdm9sdW1lIGFkZDsgcmVzdG9yZSAuYmFrIGFuZCByZW1vdmUg
-JFBSRUZJWF9ESVIiICJjb21wb3NlIGludsOhbGlkbyBhcMOzcyBhZGljaW9uYXIgdm9sdW1lOyBy
-ZXN0YXVyZSBvIC5iYWsgZSBhcGFndWUgJFBSRUZJWF9ESVIiKSIKICBmaQogIE5FRURfUkVDUkVB
-VEU9MQogIG9rICIkKEwgInZvbHVtZSBhZGRlZCB0byBkb2NrZXItY29tcG9zZS55bWwiICJ2b2x1
-bWUgYWRpY2lvbmFkbyBhbyBkb2NrZXItY29tcG9zZS55bWwiKSIKICBlY2hvICIgICQoTCAiTk9U
-RTogdG8gcmV2ZXJ0LCByZW1vdmUgdGhlIGxpbmU6ICRWT0xfTElORSIgIk5PVEE6IHBhcmEgcmV2
-ZXJ0ZXIsIHJlbW92YSBhIGxpbmhhOiAkVk9MX0xJTkUiKSIKZWxzZQogIG9rICIkKEwgInZvbHVt
-ZSBhbHJlYWR5IHByZXNlbnQiICJ2b2x1bWUgasOhIHByZXNlbnRlIikiCmZpCgojIC0tLSAzKSBB
-ZGQgW3Byb2dyYW06aWRdIHRvIHN1cGVydmlzb3JkLmNvbmYgKGlkZW1wb3RlbnQpIC0tLQppZiAh
-IGdyZXAgLXFGICJbcHJvZ3JhbTokSURdIiAiJFNVUEVSVklTT1JfQ09ORiI7IHRoZW4KICBjcCAt
-YSAiJFNVUEVSVklTT1JfQ09ORiIgIiRTVVBFUlZJU09SX0NPTkYuYmFrLiQoZGF0ZSArJVklbSVk
-JUglTSVTKSIKICAjIEZpbmQgcHJpb3JpdHkgb2YgYmFzZSBhbmQgdXNlIGJhc2UrMTAgZm9yIG5l
-dyBvbmUgKG9yIG1heCsxMCkKICBiYXNlX3ByaW89IiQoYXdrIC12IGI9IiRCQVNFX0lEIiAnCiAg
-ICAkMCB+ICJeXFxbcHJvZ3JhbToiIGIgIlxcXSIgeyBpbmI9MTsgbmV4dCB9CiAgICBpbmIgJiYg
-L15wcmlvcml0eT0vIHsgc3ViKC9wcmlvcml0eT0vLCIiKTsgcHJpbnQ7IGV4aXQgfQogICcgIiRT
-VVBFUlZJU09SX0NPTkYiKSIKICBiYXNlX3ByaW89IiR7YmFzZV9wcmlvOi01MH0iCiAgbmV3X3By
-aW89JCgoYmFzZV9wcmlvICsgMTAgKyAkKGdyZXAgLWMgJ15cW3Byb2dyYW06bXQnICIkU1VQRVJW
-SVNPUl9DT05GIiB8fCBlY2hvIDApKSkKICBjYXQgPj4gIiRTVVBFUlZJU09SX0NPTkYiIDw8RU9G
-CgpbcHJvZ3JhbTokSURdCmNvbW1hbmQ9L29wdC9tdC9iaW4vcnVuLXRlcm1pbmFsICRJRAplbnZp
-cm9ubWVudD1ESVNQTEFZPSI6OTkiCnByaW9yaXR5PSRuZXdfcHJpbwphdXRvcmVzdGFydD10cnVl
-CnN0YXJ0c2Vjcz0xNQpzdGFydHJldHJpZXM9MTAKc3RvcHNpZ25hbD1URVJNCnN0b3B3YWl0c2Vj
-cz02MApzdG9wYXNncm91cD10cnVlCmtpbGxhc2dyb3VwPXRydWUKcmVkaXJlY3Rfc3RkZXJyPXRy
-dWUKc3Rkb3V0X2xvZ2ZpbGU9L2Rldi9zdGRvdXQKc3Rkb3V0X2xvZ2ZpbGVfbWF4Ynl0ZXM9MApF
-T0YKICBvayAiJChMICJhZGRlZCBbcHJvZ3JhbTokSURdIHRvIHN1cGVydmlzb3JkLmNvbmYiICJh
-ZGljaW9uYWRvIFtwcm9ncmFtOiRJRF0gYW8gc3VwZXJ2aXNvcmQuY29uZiIpIgogIGVjaG8gIiAg
-JChMICJOT1RFOiB0byByZXZlcnQsIHJlbW92ZSB0aGUgW3Byb2dyYW06JElEXSBibG9jayBmcm9t
-IHN1cGVydmlzb3JkLmNvbmYiICJOT1RBOiBwYXJhIHJldmVydGVyLCByZW1vdmEgbyBibG9jbyBb
-cHJvZ3JhbTokSURdIGRvIHN1cGVydmlzb3JkLmNvbmYiKSIKZWxzZQogIG9rICIkKEwgInN1cGVy
-dmlzb3JkIHByb2dyYW0gYmxvY2sgYWxyZWFkeSBwcmVzZW50IiAiYmxvY28gZG8gcHJvZ3JhbWEg
-bm8gc3VwZXJ2aXNvcmQgasOhIHByZXNlbnRlIikiCmZpCgojIC0tLSA0KSBXaW5lIHByZWZpeCBm
-cm9tIHNjcmF0Y2ggKE5FVkVSIGNvcHkgd2hvbGUgcHJlZml4KSAtLS0KaWYgW1sgISAtZiAiJFBS
-RUZJWF9ESVIvLm10X3ByZWZpeF9yZWFkeSIgXV07IHRoZW4KICBsb2cgSU5GTyAiJChMICJjcmVh
-dGluZyBXaW5lIHByZWZpeCBmcm9tIHNjcmF0Y2ggKHdpbmVib290IC0taW5pdCkiICJjcmlhbmRv
-IHByZWZpeG8gV2luZSBkbyB6ZXJvICh3aW5lYm9vdCAtLWluaXQpIikiCiAgIyBFbnN1cmUgdGhl
-IGVtcHR5IGRpciBpcyBtb3VudGVkOyBpZiB2b2x1bWUgd2FzIGp1c3QgYWRkZWQgd2UgbXVzdCBy
-ZWNyZWF0ZSBmaXJzdAogIGlmICgoIE5FRURfUkVDUkVBVEUgKSk7IHRoZW4KICAgIHdhcm4gIiQo
-TCAicmVjcmVhdGluZyBjb250YWluZXIgdG8gcGljayB1cCBuZXcgdm9sdW1lIChub1ZOQyBkcm9w
-cyB+MzBzKSIgInJlY3JpYW5kbyBjb250YWluZXIgcGFyYSBwZWdhciBvIG5vdm8gdm9sdW1lIChu
-b1ZOQyBjYWkgfjMwcykiKSIKICAgIGRjIHVwIC1kIC0tZm9yY2UtcmVjcmVhdGUgPi9kZXYvbnVs
-bCAyPiYxIHx8IGRpZSAiJChMICJjb21wb3NlIHVwIC0tZm9yY2UtcmVjcmVhdGUgZmFpbGVkIiAi
-Y29tcG9zZSB1cCAtLWZvcmNlLXJlY3JlYXRlIGZhbGhvdSIpIgogICAgTkVFRF9SRUNSRUFURT0w
-CiAgICAjIHdhaXQgZm9yIHN1cGVydmlzb3IKICAgIGZvciBpIGluICQoc2VxIDEgMzApOyBkbwog
-ICAgICBkYyBleGVjIC1UIG10IHRlc3QgLVMgL3RtcC9zdXBlcnZpc29yLnNvY2sgPi9kZXYvbnVs
-bCAyPiYxICYmIGJyZWFrCiAgICAgIHNsZWVwIDIKICAgIGRvbmUKICBmaQoKICBkYyBleGVjIC1U
-IC1lIFdJTkVQUkVGSVg9Ii9ob21lL210L3ByZWZpeC8kSUQiIC1lIFdJTkVBUkNIPXdpbjY0IFwK
-ICAgIC1lIFdJTkVETExPVkVSUklERVM9Im1zY29yZWUsbXNodG1sPWQ7d2luZW1lbnVidWlsZGVy
-LmV4ZT1kIiBcCiAgICBtdCB0aW1lb3V0IDMwMCB3aW5lYm9vdCAtLWluaXQgXAogICAgfHwgZGll
-ICIkKEwgIndpbmVib290IC0taW5pdCBmYWlsZWQgZm9yICRJRCIgIndpbmVib290IC0taW5pdCBm
-YWxob3UgcGFyYSAkSUQiKSIKCiAgZGMgZXhlYyAtVCAtZSBXSU5FUFJFRklYPSIvaG9tZS9tdC9w
-cmVmaXgvJElEIiBcCiAgICBtdCB0aW1lb3V0IDYwIHdpbmUgcmVnIGFkZCAnSEtDVVxTb2Z0d2Fy
-ZVxXaW5lJyAvdiBWZXJzaW9uIC9kIHdpbjExIC9mID4vZGV2L251bGwgMj4mMSB8fCB0cnVlCgog
-IGRjIGV4ZWMgLVQgLWUgV0lORVBSRUZJWD0iL2hvbWUvbXQvcHJlZml4LyRJRCIgbXQgd2luZXNl
-cnZlciAtayA+L2Rldi9udWxsIDI+JjEgfHwgdHJ1ZQogIHRvdWNoICIkUFJFRklYX0RJUi8ubXRf
-cHJlZml4X3JlYWR5IgogIGNob3duIDEwMDA6MTAwMCAiJFBSRUZJWF9ESVIvLm10X3ByZWZpeF9y
-ZWFkeSIKICBvayAiJChMICJXaW5lIHByZWZpeCByZWFkeSIgInByZWZpeG8gV2luZSBwcm9udG8i
-KSIKZWxzZQogIG9rICIkKEwgIldpbmUgcHJlZml4IGFscmVhZHkgbWFya2VkIHJlYWR5IiAicHJl
-Zml4byBXaW5lIGrDoSBtYXJjYWRvIGNvbW8gcHJvbnRvIikiCiAgaWYgKCggTkVFRF9SRUNSRUFU
-RSApKTsgdGhlbgogICAgd2FybiAiJChMICJyZWNyZWF0aW5nIGNvbnRhaW5lciAobm9WTkMgZHJv
-cHMgfjMwcykiICJyZWNyaWFuZG8gY29udGFpbmVyIChub1ZOQyBjYWkgfjMwcykiKSIKICAgIGRj
-IHVwIC1kIC0tZm9yY2UtcmVjcmVhdGUgPi9kZXYvbnVsbCAyPiYxIHx8IGRpZSAiJChMICJjb21w
-b3NlIHVwIGZhaWxlZCIgImNvbXBvc2UgdXAgZmFsaG91IikiCiAgICBORUVEX1JFQ1JFQVRFPTAK
-ICAgIGZvciBpIGluICQoc2VxIDEgMzApOyBkbwogICAgICBkYyBleGVjIC1UIG10IHRlc3QgLVMg
-L3RtcC9zdXBlcnZpc29yLnNvY2sgPi9kZXYvbnVsbCAyPiYxICYmIGJyZWFrCiAgICAgIHNsZWVw
-IDIKICAgIGRvbmUKICBmaQpmaQoKIyAtLS0gNSkgQ29weSBvbmx5IFByb2dyYW0gRmlsZXMvTWV0
-YVRyYWRlciogZnJvbSBiYXNlIC0tLQppZiBbWyAhIC1zICIkUFJFRklYX0RJUi8ubXRfZXhlX3Bh
-dGgiIF1dOyB0aGVuCiAgbG9nIElORk8gIiQoTCAiY29weWluZyBNZXRhVHJhZGVyIHByb2dyYW0g
-ZmlsZXMgZnJvbSAkQkFTRV9JRCAoc3RvcCBiYXNlIGZpcnN0KSIgImNvcGlhbmRvIGFycXVpdm9z
-IGRvIE1ldGFUcmFkZXIgZGUgJEJBU0VfSUQgKHBhcm8gYSBiYXNlIGFudGVzKSIpIgogIGRjIGV4
-ZWMgLVQgbXQgbXQtc3Ygc3RvcCAiJEJBU0VfSUQiID4vZGV2L251bGwgMj4mMSB8fCB0cnVlCiAg
-c2xlZXAgMwoKICAjIExvY2F0ZSBzb3VyY2UgUHJvZ3JhbSBGaWxlcyBmb2xkZXIgb24gaG9zdAog
-IHNyY19tdD0iIgogIHNyY19tdD0iJChmaW5kICIkQkFTRV9QUkVGSVgvZHJpdmVfYyIgLW1heGRl
-cHRoIDQgLXR5cGUgZCBcKCAtaW5hbWUgJ01ldGFUcmFkZXIgNScgLW8gLWluYW1lICdNZXRhVHJh
-ZGVyIDQnIC1vIC1pbmFtZSAnTWV0YVRyYWRlcionIFwpIFwKICAgICEgLXBhdGggJyovd2luZG93
-cy8qJyAyPi9kZXYvbnVsbCB8IGhlYWQgLTEgfHwgdHJ1ZSkiCiAgaWYgW1sgLXogIiRzcmNfbXQi
-IF1dOyB0aGVuCiAgICBkYyBleGVjIC1UIG10IG10LXN2IHN0YXJ0ICIkQkFTRV9JRCIgPi9kZXYv
-bnVsbCAyPiYxIHx8IHRydWUKICAgIGRpZSAiJChMICJjb3VsZCBub3QgZmluZCBNZXRhVHJhZGVy
-IGZvbGRlciB1bmRlciAkQkFTRV9QUkVGSVgvZHJpdmVfYyIgIm7Do28gYWNoZWkgcGFzdGEgTWV0
-YVRyYWRlciBlbSAkQkFTRV9QUkVGSVgvZHJpdmVfYyIpIgogIGZpCgogICMgRGVzdGluYXRpb246
-IHNhbWUgcmVsYXRpdmUgcGF0aCB1bmRlciBuZXcgcHJlZml4LCB3aXRoIGEgc3VmZml4IHRvIGF2
-b2lkIG11dGV4IGNvbGxpc2lvbnMKICByZWw9IiR7c3JjX210IyIkQkFTRV9QUkVGSVgvIn0iCiAg
-ZGVzdF9wYXJlbnQ9IiRQUkVGSVhfRElSLyQoZGlybmFtZSAiJHJlbCIpIgogIGJhc2VfbmFtZT0i
-JChiYXNlbmFtZSAiJHNyY19tdCIpIgogIGRlc3RfbmFtZT0iJHtiYXNlX25hbWV9IC0gJHtJRH0i
-CiAgZGVzdF9tdD0iJGRlc3RfcGFyZW50LyRkZXN0X25hbWUiCiAgbWtkaXIgLXAgIiRkZXN0X3Bh
-cmVudCIKCiAgIyBDb3B5IHRvbGVyYXRpbmcgZXZhcG9yYXRpbmcgZmlsZXMKICAoCiAgICBzZXQg
-K2UKICAgIGNwIC1hICIkc3JjX210IiAiJGRlc3RfbXQiIDI+L2Rldi9udWxsIHx8IHRydWUKICAg
-ICMgc2Vjb25kIHBhc3MgZm9yIGFueXRoaW5nIHRoYXQgYXBwZWFyZWQKICAgIHJzeW5jIC1hIC0t
-aWdub3JlLWVycm9ycyAiJHNyY19tdC8iICIkZGVzdF9tdC8iIDI+L2Rldi9udWxsIHx8IFwKICAg
-ICAgY3AgLWEgIiRzcmNfbXQvLiIgIiRkZXN0X210LyIgMj4vZGV2L251bGwgfHwgdHJ1ZQogICkK
-ICBjaG93biAtUiAxMDAwOjEwMDAgIiRQUkVGSVhfRElSL2RyaXZlX2MiIDI+L2Rldi9udWxsIHx8
-IHRydWUKCiAgIyBGaW5kIHRoZSBleGUgaW5zaWRlIGRlc3QKICBleGVfbmFtZT0idGVybWluYWw2
-NC5leGUiCiAgW1sgIiRUSVBPIiA9PSAibXQ0IiBdXSAmJiBleGVfbmFtZT0idGVybWluYWwuZXhl
-IgogIGZvdW5kPSIkKGZpbmQgIiRkZXN0X210IiAtbWF4ZGVwdGggMyAtdHlwZSBmIC1pbmFtZSAi
-JGV4ZV9uYW1lIiAtcHJpbnQgLXF1aXQgMj4vZGV2L251bGwgfHwgdHJ1ZSkiCiAgaWYgW1sgLXog
-IiRmb3VuZCIgJiYgIiRUSVBPIiA9PSAibXQ0IiBdXTsgdGhlbgogICAgZm91bmQ9IiQoZmluZCAi
-JGRlc3RfbXQiIC1tYXhkZXB0aCAzIC10eXBlIGYgLWluYW1lICd0ZXJtaW5hbDY0LmV4ZScgLXBy
-aW50IC1xdWl0IDI+L2Rldi9udWxsIHx8IHRydWUpIgogIGZpCiAgaWYgW1sgLXogIiRmb3VuZCIg
-XV07IHRoZW4KICAgIGRjIGV4ZWMgLVQgbXQgbXQtc3Ygc3RhcnQgIiRCQVNFX0lEIiA+L2Rldi9u
-dWxsIDI+JjEgfHwgdHJ1ZQogICAgZGllICIkKEwgImV4ZWN1dGFibGUgbm90IGZvdW5kIGFmdGVy
-IGNvcHkgaW4gJGRlc3RfbXQiICJleGVjdXTDoXZlbCBuw6NvIGVuY29udHJhZG8gYXDDs3MgY8Oz
-cGlhIGVtICRkZXN0X210IikiCiAgZmkKCiAgIyBDb250YWluZXIgcGF0aCBmb3IgbWFya2VyCiAg
-Y29udF9wYXRoPSIke2ZvdW5kLyMiJFBSRUZJWF9ESVIiL1wvaG9tZVwvbXRcL3ByZWZpeFwvJElE
-fSIKICBwcmludGYgJyVzXG4nICIkY29udF9wYXRoIiA+ICIkUFJFRklYX0RJUi8ubXRfZXhlX3Bh
-dGgiCiAgY2hvd24gMTAwMDoxMDAwICIkUFJFRklYX0RJUi8ubXRfZXhlX3BhdGgiCiAgY2htb2Qg
-NzAwICIkUFJFRklYX0RJUiIKCiAgIyBSZXN0YXJ0IGJhc2UKICBkYyBleGVjIC1UIG10IG10LXN2
-IHN0YXJ0ICIkQkFTRV9JRCIgPi9kZXYvbnVsbCAyPiYxIHx8IHRydWUKICBvayAiJChMICJwcm9n
-cmFtIGZpbGVzIGNvcGllZDsgbWFya2VyIOKGkiAkY29udF9wYXRoIiAiYXJxdWl2b3MgY29waWFk
-b3M7IG1hcmNhZG9yIOKGkiAkY29udF9wYXRoIikiCmVsc2UKICBvayAiJChMICIubXRfZXhlX3Bh
-dGggYWxyZWFkeSBwcmVzZW50IiAiLm10X2V4ZV9wYXRoIGrDoSBwcmVzZW50ZSIpIgpmaQoKY2hv
-d24gLVIgMTAwMDoxMDAwICIkUFJFRklYX0RJUiIgMj4vZGV2L251bGwgfHwgdHJ1ZQoKIyAtLS0g
-NikgU3RhcnQgdGhlIG5ldyBwcm9ncmFtIC0tLQppZiAoKCBORUVEX1JFQ1JFQVRFICkpOyB0aGVu
-CiAgd2FybiAiJChMICJmaW5hbCByZWNyZWF0ZSB0byBhcHBseSByZW1haW5pbmcgY2hhbmdlcyIg
-InJlY3JpYcOnw6NvIGZpbmFsIHBhcmEgYXBsaWNhciBtdWRhbsOnYXMgcmVzdGFudGVzIikiCiAg
-ZGMgdXAgLWQgLS1mb3JjZS1yZWNyZWF0ZSA+L2Rldi9udWxsIDI+JjEgfHwgZGllICIkKEwgImNv
-bXBvc2UgdXAgZmFpbGVkIiAiY29tcG9zZSB1cCBmYWxob3UiKSIKICBmb3IgaSBpbiAkKHNlcSAx
-IDMwKTsgZG8KICAgIGRjIGV4ZWMgLVQgbXQgdGVzdCAtUyAvdG1wL3N1cGVydmlzb3Iuc29jayA+
-L2Rldi9udWxsIDI+JjEgJiYgYnJlYWsKICAgIHNsZWVwIDIKICBkb25lCmZpCgpkYyBleGVjIC1U
-IG10IG10LXN2IHJlcmVhZCA+L2Rldi9udWxsIDI+JjEgfHwgdHJ1ZQpkYyBleGVjIC1UIG10IG10
-LXN2IHVwZGF0ZSA+L2Rldi9udWxsIDI+JjEgfHwgdHJ1ZQpkYyBleGVjIC1UIG10IG10LXN2IHN0
-YXJ0ICIkSUQiID4vZGV2L251bGwgMj4mMSB8fCB0cnVlCgojIFdhaXQgdXAgdG8gfjMgbWluIGZv
-ciBSVU5OSU5HCnN0PSIiCmZvciBpIGluICQoc2VxIDEgMzYpOyBkbwogIHN0PSIkKGRjIGV4ZWMg
-LVQgbXQgbXQtc3Ygc3RhdHVzICIkSUQiIDI+L2Rldi9udWxsIHwgaGVhZCAtMSB8fCB0cnVlKSIK
-ICBpZiBbWyAiJHN0IiA9PSAqUlVOTklORyogXV07IHRoZW4KICAgIG9rICIkKEwgIiRJRCBpcyBS
-VU5OSU5HIiAiJElEIGVzdMOhIFJVTk5JTkciKSIKICAgIGV4aXQgMAogIGZpCiAgc2xlZXAgNQpk
-b25lCgp3YXJuICIkKEwgIiRJRCBkaWQgbm90IHJlYWNoIFJVTk5JTkcgKGxhc3Qgc3RhdHVzOiAk
-c3QpIiAiJElEIG7Do28gY2hlZ291IGEgUlVOTklORyAow7psdGltbyBzdGF0dXM6ICRzdCkiKSIK
-ZWNobyAiICAtLS0gcmVjZW50IGNvbnRhaW5lciBsb2cgLS0tIgpkYyBsb2dzIC0tdGFpbCA0MCBt
-dCAyPiYxIHwgdGFpbCAtNDAgfHwgdHJ1ZQplY2hvICIgIC0tLSBtdC1kb2NrZXIubG9nIC0tLSIK
-ZGMgZXhlYyAtVCBtdCB0YWlsIC0zMCAvaG9tZS9tdC9sb2dzL210LWRvY2tlci5sb2cgMj4vZGV2
-L251bGwgfHwgdHJ1ZQpleGl0IDEK
+PT0gInRydWUiIF1dCn0KCiMgVmFsaWRhdGUgYW4gZWRpdGVkIGNvcHkgb2YgdGhlIGNvbXBvc2Ug
+ZmlsZSBhbmQgb25seSB0aGVuIHJlcGxhY2UgdGhlIHJlYWwgb25lCmFwbGljYXJfY29tcG9zZSgp
+IHsKICBpZiAhIGVudiAtdSBUWiBWTkNfUEFTU1dPUkQ9dmFsaWRhdGlvbiBkb2NrZXIgY29tcG9z
+ZSAtLXByb2plY3QtZGlyZWN0b3J5ICIkQVBQX0RJUiIgLWYgIiQxIiBjb25maWcgLXE7IHRoZW4K
+ICAgIHJtIC1mICIkMSIKICAgIGRpZSAiJChMICJlZGl0ZWQgZG9ja2VyLWNvbXBvc2UueW1sIGlz
+IGludmFsaWQ7IHRoZSBvcmlnaW5hbCB3YXMga2VwdCIgIm8gZG9ja2VyLWNvbXBvc2UueW1sIGVk
+aXRhZG8gw6kgaW52w6FsaWRvOyBvIG9yaWdpbmFsIGZvaSBtYW50aWRvIikiCiAgZmkKICBjYXQg
+IiQxIiA+ICIkQ09NUE9TRV9GSUxFIgogIHJtIC1mICIkMSIKfQoKIyAtLS0gVmFsaWRhdGUgY29t
+bW9uLnNoIHN1cHBvcnRzIGR5bmFtaWMgaWRzIC0tLQppZiAhIGdyZXAgLXFFICdtdFs0NV1cW2Et
+ejAtOVxdJyAiJENPTU1PTl9TSCIgMj4vZGV2L251bGw7IHRoZW4KICAjIFBhdGNoIGxvYWRfdGVy
+bWluYWwgdG8gYWNjZXB0IG10NCogLyBtdDUqIHBhdHRlcm5zIGlmIHN0aWxsIHRoZSBvbGQgZml4
+ZWQgY2FzZQogIGlmIGdyZXAgLXEgJ2Nhc2UgIiR7MTotfSIgaW4nICIkQ09NTU9OX1NIIjsgdGhl
+bgogICAgbG9nIElORk8gIiQoTCAidXBkYXRpbmcgY29tbW9uLnNoIGZvciBkeW5hbWljIHRlcm1p
+bmFsIGlkcyIgImF0dWFsaXphbmRvIGNvbW1vbi5zaCBwYXJhIGlkcyBkaW7Dom1pY29zIikiCiAg
+ICBjcCAtYSAiJENPTU1PTl9TSCIgIiRDT01NT05fU0guYmFrLiQoZGF0ZSArJVklbSVkJUglTSVT
+KSIKICAgIHB5dGhvbjMgLSAiJENPTU1PTl9TSCIgPDwnUFknCmltcG9ydCByZSwgc3lzCnBhdGgg
+PSBzeXMuYXJndlsxXQpzcmMgPSBvcGVuKHBhdGgpLnJlYWQoKQojIFJlcGxhY2UgdGhlIGZpeGVk
+IG10NHxtdDUgY2FzZSB3aXRoIHBhdHRlcm4gbWF0Y2hpbmcKb2xkID0gcmUuc2VhcmNoKAogICAg
+cidsb2FkX3Rlcm1pbmFsXChcKSBcey4qP01UX01BUktFUj0iXCRXSU5FUFJFRklYL1wubXRfZXhl
+X3BhdGgiXG5cfScsCiAgICBzcmMsIHJlLlMpCmlmIG5vdCBvbGQ6CiAgICBzeXMuZXhpdCgwKQpu
+ZXcgPSByJycnbG9hZF90ZXJtaW5hbCgpIHsKICBsb2NhbCBkZWZhdWx0X2RlcHM9ImNvcmVmb250
+cyB2Y3J1bjIwMTkgd2luaHR0cCBnZGlwbHVzIG1zeG1sNiIKICBsb2NhbCBpZD0iJHsxOi19Igog
+IGNhc2UgIiRpZCIgaW4KICAgIG10NHxtdDRbYS16MC05XSopCiAgICAgIE1UX0lEPSIkaWQiOyBN
+VF9OQU1FPSJNZXRhVHJhZGVyIDQiOyBNVF9BUkNIPSIke01UNF9BUkNIOi13aW42NH0iOyBNVF9F
+WEVfTkFNRT0idGVybWluYWwuZXhlIgogICAgICBNVF9VUkw9Imh0dHBzOi8vZG93bmxvYWQubXFs
+NS5jb20vY2RuL3dlYi9tZXRhcXVvdGVzLnNvZnR3YXJlLmNvcnAvbXQ0L210NG9sZHNldHVwLmV4
+ZSIKICAgICAgTVRfREVQUz0iJHtFQV9ERVBTX01UNDotJGRlZmF1bHRfZGVwc30iIDs7CiAgICBt
+dDV8bXQ1W2EtejAtOV0qKQogICAgICBNVF9JRD0iJGlkIjsgTVRfTkFNRT0iTWV0YVRyYWRlciA1
+IjsgTVRfQVJDSD0id2luNjQiOyBNVF9FWEVfTkFNRT0idGVybWluYWw2NC5leGUiCiAgICAgIE1U
+X1VSTD0iaHR0cHM6Ly9kb3dubG9hZC5tcWw1LmNvbS9jZG4vd2ViL21ldGFxdW90ZXMuc29mdHdh
+cmUuY29ycC9tdDUvbXQ1c2V0dXAuZXhlIgogICAgICBNVF9ERVBTPSIke0VBX0RFUFNfTVQ1Oi0k
+ZGVmYXVsdF9kZXBzfSIgOzsKICAgICopIGRpZSBsaWIgIiQoTCAiaW52YWxpZCB0ZXJtaW5hbDog
+JyR7MTotfSciICJ0ZXJtaW5hbCBpbnbDoWxpZG86ICckezE6LX0nIikiIDs7CiAgZXNhYwogIGV4
+cG9ydCBXSU5FUFJFRklYPSIvaG9tZS9tdC9wcmVmaXgvJE1UX0lEIgogIGV4cG9ydCBXSU5FQVJD
+SD0iJE1UX0FSQ0giCiAgTVRfTUFSS0VSPSIkV0lORVBSRUZJWC8ubXRfZXhlX3BhdGgiCn0nJycK
+c3JjID0gc3JjWzpvbGQuc3RhcnQoKV0gKyBuZXcgKyBzcmNbb2xkLmVuZCgpOl0Kb3BlbihwYXRo
+LCAndycpLndyaXRlKHNyYykKUFkKICBlbHNlCiAgICBkaWUgIiQoTCAiY29tbW9uLnNoIGRvZXMg
+bm90IHN1cHBvcnQgZHluYW1pYyBpZHMgYW5kIGNvdWxkIG5vdCBiZSBwYXRjaGVkIGF1dG9tYXRp
+Y2FsbHkiICJjb21tb24uc2ggbsOjbyBzdXBvcnRhIGlkcyBkaW7Dom1pY29zIGUgbsOjbyBww7Rk
+ZSBzZXIgY29ycmlnaWRvIGF1dG9tYXRpY2FtZW50ZSIpIgogIGZpCmZpCgojIC0tLSBFbnN1cmUg
+YmluZC1tb3VudHMgZm9yIHN1cGVydmlzb3JkLmNvbmYgYW5kIGNvbW1vbi5zaCAocGVyc2lzdCBh
+Y3Jvc3MgcmVjcmVhdGUpIC0tLQplbnN1cmVfYmluZF9tb3VudHMoKSB7CiAgbG9jYWwgY2hhbmdl
+ZD0wCiAgbG9jYWwgY29uZl92b2w9Ii4vZG9ja2VyL3N1cGVydmlzb3JkLmNvbmY6L2V0Yy9zdXBl
+cnZpc29yL210LmNvbmY6cm8iCiAgbG9jYWwgY29tbW9uX3ZvbD0iLi9kb2NrZXIvbGliL2NvbW1v
+bi5zaDovb3B0L210L2xpYi9jb21tb24uc2g6cm8iCiAgaWYgISBncmVwIC1xRiAic3VwZXJ2aXNv
+cmQuY29uZjovZXRjL3N1cGVydmlzb3IvbXQuY29uZiIgIiRDT01QT1NFX0ZJTEUiOyB0aGVuCiAg
+ICBjcCAtYSAiJENPTVBPU0VfRklMRSIgIiRDT01QT1NFX0ZJTEUuYmFrLiQoZGF0ZSArJVklbSVk
+JUglTSVTKSIKICAgICMgSW5zZXJ0IGFmdGVyIHRoZSBpbnN0YWxsZXJzIHZvbHVtZSBsaW5lCiAg
+ICBjcCAiJENPTVBPU0VfRklMRSIgIiRDT01QT1NFX0ZJTEUudG1wIgogICAgc2VkIC1pICIvaW5z
+dGFsbGVyczpcL2hvbWVcL210XC9pbnN0YWxsZXJzL2FcXCAgICAgIC0gJGNvbmZfdm9sXFxuICAg
+ICAgLSAkY29tbW9uX3ZvbCIgIiRDT01QT1NFX0ZJTEUudG1wIgogICAgZ3JlcCAtcUYgIiRjb25m
+X3ZvbCIgIiRDT01QT1NFX0ZJTEUudG1wIiB8fCB7IHJtIC1mICIkQ09NUE9TRV9GSUxFLnRtcCI7
+IGRpZSAiJChMICJjb3VsZCBub3QgYWRkIHRoZSBiaW5kLW1vdW50cyIgIm7Do28gY29uc2VndWkg
+YWRpY2lvbmFyIG9zIGJpbmQtbW91bnRzIikiOyB9CiAgICBhcGxpY2FyX2NvbXBvc2UgIiRDT01Q
+T1NFX0ZJTEUudG1wIgogICAgY2hhbmdlZD0xCiAgICBsb2cgSU5GTyAiJChMICJhZGRlZCBiaW5k
+LW1vdW50cyBmb3Igc3VwZXJ2aXNvcmQuY29uZiBhbmQgY29tbW9uLnNoIiAiYmluZC1tb3VudHMg
+ZGUgc3VwZXJ2aXNvcmQuY29uZiBlIGNvbW1vbi5zaCBhZGljaW9uYWRvcyIpIgogIGZpCiAgcmV0
+dXJuICQoKCAhIGNoYW5nZWQgKSkgICAjIHN1Y2Nlc3MgKDApIG9ubHkgd2hlbiBzb21ldGhpbmcg
+Y2hhbmdlZAp9CgojIC0tLSBHZW5lcmF0ZSBuZXh0IGlkIC0tLQpuZXh0X2lkKCkgewogIGxvY2Fs
+IGJhc2U9IiQxIiAgIyBtdDQgb3IgbXQ1CiAgbG9jYWwgc3VmZml4IGxldHRlcnM9ImJjZGVmZ2hp
+amtsbW5vcHFyc3R1dnd4eXoiIGkgYyBjYW5kCiAgIyBQcmVmZXIgc2luZ2xlIGxldHRlciB0aGVu
+IGRpZ2l0IGNvbWJvczsgc2tpcCB0aGUgYmFzZSBpdHNlbGYKICBmb3IgKChpPTA7IGk8JHsjbGV0
+dGVyc307IGkrKykpOyBkbwogICAgYz0iJHtsZXR0ZXJzOmk6MX0iCiAgICBjYW5kPSIke2Jhc2V9
+JHtjfSIKICAgIFtbIC1kICIkQVBQX0RJUi9kYXRhL3ByZWZpeC0kY2FuZCIgXV0gJiYgY29udGlu
+dWUKICAgIGdyZXAgLXFGICJbcHJvZ3JhbTokY2FuZF0iICIkU1VQRVJWSVNPUl9DT05GIiAyPi9k
+ZXYvbnVsbCAmJiBjb250aW51ZQogICAgcHJpbnRmICclcycgIiRjYW5kIgogICAgcmV0dXJuIDAK
+ICBkb25lCiAgIyBmYWxsYmFjazogbXQ0YjIsIG10NWMzIOKApgogIGZvciAoKGk9MjsgaTw9OTk7
+IGkrKykpOyBkbwogICAgZm9yICgoaj0wOyBqPCR7I2xldHRlcnN9OyBqKyspKTsgZG8KICAgICAg
+Yz0iJHtsZXR0ZXJzOmo6MX0iCiAgICAgIGNhbmQ9IiR7YmFzZX0ke2N9JHtpfSIKICAgICAgW1sg
+JHsjY2FuZH0gLWd0IDYgXV0gJiYgY29udGludWUgICMga2VlcCB3aXRoaW4gezAsM30gZXh0cmEg
+Y2hhcnMgYWZ0ZXIgbXQ0L210NQogICAgICBbWyAtZCAiJEFQUF9ESVIvZGF0YS9wcmVmaXgtJGNh
+bmQiIF1dICYmIGNvbnRpbnVlCiAgICAgIGdyZXAgLXFGICJbcHJvZ3JhbTokY2FuZF0iICIkU1VQ
+RVJWSVNPUl9DT05GIiAyPi9kZXYvbnVsbCAmJiBjb250aW51ZQogICAgICBwcmludGYgJyVzJyAi
+JGNhbmQiCiAgICAgIHJldHVybiAwCiAgICBkb25lCiAgZG9uZQogIHJldHVybiAxCn0KCmlmIFtb
+IC1uICIkUkVRX0lEIiBdXTsgdGhlbgogIElEPSIkUkVRX0lEIgogIFtbICIkSUQiID1+IF5tdFs0
+NV1bYS16MC05XXswLDN9JCBdXSB8fCBkaWUgIiQoTCAiaW52YWxpZCBpZCAnJElEJyAocmVnZXg6
+IF5tdFs0NV1bYS16MC05XXswLDN9JCkiICJpZCBpbnbDoWxpZG8gJyRJRCciKSIKICAjIHRpcG8g
+bXVzdCBtYXRjaCBpZCBwcmVmaXgKICBpZiBbWyAiJFRJUE8iID09ICJtdDQiICYmICIkSUQiICE9
+IG10NCogXV07IHRoZW4gZGllICIkKEwgImlkICRJRCBpcyBub3QgYW4gbXQ0IGlkIiAiaWQgJElE
+IG7Do28gw6kgbXQ0IikiOyBmaQogIGlmIFtbICIkVElQTyIgPT0gIm10NSIgJiYgIiRJRCIgIT0g
+bXQ1KiBdXTsgdGhlbiBkaWUgIiQoTCAiaWQgJElEIGlzIG5vdCBhbiBtdDUgaWQiICJpZCAkSUQg
+bsOjbyDDqSBtdDUiKSI7IGZpCmVsc2UKICBJRD0iJChuZXh0X2lkICIkVElQTyIpIiB8fCBkaWUg
+IiQoTCAiY291bGQgbm90IGFsbG9jYXRlIGEgZnJlZSBpZCBmb3IgJFRJUE8iICJuw6NvIGZvaSBw
+b3Nzw612ZWwgYWxvY2FyIHVtIGlkIGxpdnJlIHBhcmEgJFRJUE8iKSIKZmkKCkJBU0VfSUQ9IiRU
+SVBPIiAgICMgbXQ0IG9yIG10NSDigJQgc291cmNlIG9mIFByb2dyYW0gRmlsZXMgY29weQpQUkVG
+SVhfRElSPSIkQVBQX0RJUi9kYXRhL3ByZWZpeC0kSUQiCkJBU0VfUFJFRklYPSIkQVBQX0RJUi9k
+YXRhL3ByZWZpeC0kQkFTRV9JRCIKVk9MX0xJTkU9Ii4vZGF0YS9wcmVmaXgtJElEOi9ob21lL210
+L3ByZWZpeC8kSUQiCgpsb2cgSU5GTyAiJChMICJ0YXJnZXQgaWQ6ICRJRCAodHlwZSAkVElQTywg
+YmFzZSAkQkFTRV9JRCkiICJpZCBhbHZvOiAkSUQgKHRpcG8gJFRJUE8sIGJhc2UgJEJBU0VfSUQp
+IikiCgojIERpc2sgY2hlY2s6IG5lZWQgfjIgR0IgZnJlZQpGUkVFX0dCPSIkKGRmIC1CRyAtLW91
+dHB1dD1hdmFpbCAiJEFQUF9ESVIiIDI+L2Rldi9udWxsIHwgYXdrICdOUj09Mntnc3ViKC9bXjAt
+OV0vLCIiLCQxKTsgcHJpbnQgJDErMH0nKSIKaWYgW1sgLW4gIiRGUkVFX0dCIiAmJiAiJEZSRUVf
+R0IiICE9ICIwIiBdXSAmJiAoKCBGUkVFX0dCIDwgMiApKTsgdGhlbgogIGRpZSAiJChMICJub3Qg
+ZW5vdWdoIGRpc2sgc3BhY2U6ICR7RlJFRV9HQn1HQiBmcmVlIChuZWVkIOKJpSAyR0IpIiAiZXNw
+YcOnbyBlbSBkaXNjbyBpbnN1ZmljaWVudGU6ICR7RlJFRV9HQn1HQiBsaXZyZXMgKHByZWNpc2Eg
+4omlIDJHQikiKSIKZmkKCiMgUkFNIGhldXJpc3RpYwpOX1RFUk09IiQoZmluZCAiJEFQUF9ESVIv
+ZGF0YSIgLW1heGRlcHRoIDEgLXR5cGUgZCAtbmFtZSAncHJlZml4LSonIDI+L2Rldi9udWxsIHwg
+d2MgLWwpIgpOX1RFUk09JCgoTl9URVJNICsgMSkpCk1FTV9MSU1JVF9SQVc9IiQoZ3JlcCAtRSAn
+Xk1FTV9MSU1JVD0nICIkRU5WX0ZJTEUiIDI+L2Rldi9udWxsIHwgaGVhZCAtMSB8IGN1dCAtZD0g
+LWYyLSB8IHRyIC1kICdccicgfHwgdHJ1ZSkiCk1FTV9MSU1JVF9SQVc9IiR7TUVNX0xJTUlUX1JB
+VyNcIn0iOyBNRU1fTElNSVRfUkFXPSIke01FTV9MSU1JVF9SQVclXCJ9IgpNRU1fTElNSVRfUkFX
+PSIke01FTV9MSU1JVF9SQVcjXCd9IjsgTUVNX0xJTUlUX1JBVz0iJHtNRU1fTElNSVRfUkFXJVwn
+fSIKTUVNX01CPSIke01FTV9MSU1JVF9SQVclbX0iCk1FTV9NQj0iJHtNRU1fTUIlTX0iCk1FTV9N
+Qj0iJHtNRU1fTUIlJVteMC05XSp9IiAgICMga2VlcCBvbmx5IGxlYWRpbmcgZGlnaXRzCmlmIFtb
+ICIkTUVNX01CIiA9fiBeWzAtOV0rJCBdXSAmJiAoKCBNRU1fTUIgPCA1MDAgKiBOX1RFUk0gKSk7
+IHRoZW4KICB3YXJuICIkKEwgIk1FTV9MSU1JVD0ke01FTV9MSU1JVF9SQVd9IG1heSBiZSBsb3cg
+Zm9yICROX1RFUk0gdGVybWluYWxzIChydWxlIG9mIHRodW1iOiDiiaU1MDBtIGVhY2gpLiBDb25z
+aWRlciByYWlzaW5nIGl0IGluIC5lbnYuIiAiTUVNX0xJTUlUPSR7TUVNX0xJTUlUX1JBV30gcG9k
+ZSBzZXIgYmFpeG8gcGFyYSAkTl9URVJNIHRlcm1pbmFpcyAocmVncmE6IOKJpTUwMG0gY2FkYSku
+IENvbnNpZGVyZSBhdW1lbnRhciBubyAuZW52LiIpIgpmaQoKIyBJZGVtcG90ZW5jeTogaWYgZnVs
+bHkgaW50YWN0LCBleGl0IHN1Y2Nlc3MKaWYgW1sgLXMgIiRQUkVGSVhfRElSLy5tdF9leGVfcGF0
+aCIgJiYgLWYgIiRQUkVGSVhfRElSLy5tdF9wcmVmaXhfcmVhZHkiIF1dOyB0aGVuCiAgbG9jYWxf
+ZXhlX2hvc3Q9IiIKICBleGVfYz0iJCg8IiRQUkVGSVhfRElSLy5tdF9leGVfcGF0aCIpIgogIGV4
+ZV9jPSIke2V4ZV9jLy9cXC8vfSI7IGV4ZV9jPSIke2V4ZV9jI1tBLVphLXpdOn0iCiAgbG9jYWxf
+ZXhlX2hvc3Q9IiR7ZXhlX2MvIyIvaG9tZS9tdC9wcmVmaXgvJElEIi8kUFJFRklYX0RJUn0iCiAg
+aWYgW1sgLWYgIiRsb2NhbF9leGVfaG9zdCIgXV07IHRoZW4KICAgIG9rICIkKEwgIiRJRCBhbHJl
+YWR5IGluc3RhbGxlZCBhbmQgaW50YWN0OyBub3RoaW5nIHRvIGRvIiAiJElEIGrDoSBpbnN0YWxh
+ZG8gZSDDrW50ZWdybzsgbmFkYSBhIGZhemVyIikiCiAgICAjIEVuc3VyZSBzdXBlcnZpc29yZCBr
+bm93cyBhYm91dCBpdAogICAgaWYgY29udGFpbmVyX3J1bm5pbmc7IHRoZW4KICAgICAgaWYgISBn
+cmVwIC1xRiAiW3Byb2dyYW06JElEXSIgIiRTVVBFUlZJU09SX0NPTkYiOyB0aGVuCiAgICAgICAg
+d2FybiAiJChMICJwcm9ncmFtIGJsb2NrIG1pc3Npbmc7IHdpbGwgcmVwYWlyIHN1cGVydmlzb3Jk
+IGVudHJ5IiAiYmxvY28gZG8gcHJvZ3JhbWEgYXVzZW50ZTsgdm91IHJlcGFyYXIgYSBlbnRyYWRh
+IGRvIHN1cGVydmlzb3JkIikiCiAgICAgIGVsc2UKICAgICAgICBkYyBleGVjIC1UIG10IG10LXN2
+IHN0YXJ0ICIkSUQiID4vZGV2L251bGwgMj4mMSB8fCB0cnVlCiAgICAgICAgZXhpdCAwCiAgICAg
+IGZpCiAgICBlbHNlCiAgICAgIGV4aXQgMAogICAgZmkKICBmaQpmaQoKIyBCYXNlIHRlcm1pbmFs
+IG11c3QgZXhpc3QgKHdlIGNvcHkgUHJvZ3JhbSBGaWxlcyBmcm9tIGl0KQppZiBbWyAhIC1zICIk
+QkFTRV9QUkVGSVgvLm10X2V4ZV9wYXRoIiBdXTsgdGhlbgogIGRpZSAiJChMICJiYXNlIHRlcm1p
+bmFsICRCQVNFX0lEIGlzIG5vdCBpbnN0YWxsZWQuIEluc3RhbGwgaXQgZmlyc3QgKG1lbnUgb3B0
+aW9uIDIpLiIgInRlcm1pbmFsIGJhc2UgJEJBU0VfSUQgbsOjbyBlc3TDoSBpbnN0YWxhZG8uIElu
+c3RhbGUgcHJpbWVpcm8gKG9ww6fDo28gMiBkbyBtZW51KS4iKSIKZmkKCmNvbnRhaW5lcl9ydW5u
+aW5nIHx8IGRpZSAiJChMICJjb250YWluZXIgaXMgbm90IHJ1bm5pbmc7IHN0YXJ0IGl0IGZpcnN0
+IiAiY29udGFpbmVyIG7Do28gZXN0w6Egcm9kYW5kbzsgaW5pY2llLW8gcHJpbWVpcm8iKSIKCiMg
+QmluZC1tb3VudHMgKG1heSB0cmlnZ2VyIGEgcmVjcmVhdGUgbGF0ZXIpCk5FRURfUkVDUkVBVEU9
+MAppZiBlbnN1cmVfYmluZF9tb3VudHM7IHRoZW4gTkVFRF9SRUNSRUFURT0xOyBmaQoKIyAtLS0g
+MSkgQ3JlYXRlIGhvc3QgcHJlZml4IGRpciAtLS0KbWtkaXIgLXAgIiRQUkVGSVhfRElSIgpjaG93
+biAxMDAwOjEwMDAgIiRQUkVGSVhfRElSIgpjaG1vZCA3MDAgIiRQUkVGSVhfRElSIgpvayAiJChM
+ICJjcmVhdGVkICRQUkVGSVhfRElSIiAiY3JpYWRvICRQUkVGSVhfRElSIikiCgojIC0tLSAyKSBB
+ZGQgdm9sdW1lIHRvIGNvbXBvc2UgKGlkZW1wb3RlbnQpIC0tLQppZiAhIGdyZXAgLXFGICIkVk9M
+X0xJTkUiICIkQ09NUE9TRV9GSUxFIjsgdGhlbgogIGNwIC1hICIkQ09NUE9TRV9GSUxFIiAiJENP
+TVBPU0VfRklMRS5iYWsuJChkYXRlICslWSVtJWQlSCVNJVMpIgogICMgSW5zZXJ0IGFmdGVyIHRo
+ZSBsYXN0IHByZWZpeCB2b2x1bWUgb3IgYWZ0ZXIgaW5zdGFsbGVycwogIGlmIGdyZXAgLXEgJ3By
+ZWZpeC1tdCcgIiRDT01QT1NFX0ZJTEUiOyB0aGVuCiAgICAjIGFwcGVuZCBhZnRlciB0aGUgbGFz
+dCAuL2RhdGEvcHJlZml4LSBsaW5lIGluc2lkZSB2b2x1bWVzCiAgICBhd2sgLXYgbGluZT0iICAg
+ICAgLSAkVk9MX0xJTkUiICcKICAgICAgL3ByZWZpeC0uKjpcL2hvbWVcL210XC9wcmVmaXhcLy8g
+eyBsYXN0PU5SIH0KICAgICAgeyBsaW5lc1tOUl09JDAgfQogICAgICBFTkQgewogICAgICAgIGZv
+ciAoaT0xOyBpPD1OUjsgaSsrKSB7CiAgICAgICAgICBwcmludCBsaW5lc1tpXQogICAgICAgICAg
+aWYgKGk9PWxhc3QpIHByaW50IGxpbmUKICAgICAgICB9CiAgICAgIH0KICAgICcgIiRDT01QT1NF
+X0ZJTEUiID4gIiRDT01QT1NFX0ZJTEUudG1wIgogIGVsc2UKICAgIGNwICIkQ09NUE9TRV9GSUxF
+IiAiJENPTVBPU0VfRklMRS50bXAiCiAgICBzZWQgLWkgIi9pbnN0YWxsZXJzOlwvaG9tZVwvbXRc
+L2luc3RhbGxlcnMvYVxcICAgICAgLSAkVk9MX0xJTkUiICIkQ09NUE9TRV9GSUxFLnRtcCIKICBm
+aQogIGdyZXAgLXFGICIkVk9MX0xJTkUiICIkQ09NUE9TRV9GSUxFLnRtcCIgfHwgeyBybSAtZiAi
+JENPTVBPU0VfRklMRS50bXAiOyBkaWUgIiQoTCAiY291bGQgbm90IGFkZCB0aGUgdm9sdW1lIHRv
+IGRvY2tlci1jb21wb3NlLnltbCIgIm7Do28gY29uc2VndWkgYWRpY2lvbmFyIG8gdm9sdW1lIGFv
+IGRvY2tlci1jb21wb3NlLnltbCIpIjsgfQogIGFwbGljYXJfY29tcG9zZSAiJENPTVBPU0VfRklM
+RS50bXAiCiAgTkVFRF9SRUNSRUFURT0xCiAgb2sgIiQoTCAidm9sdW1lIGFkZGVkIHRvIGRvY2tl
+ci1jb21wb3NlLnltbCIgInZvbHVtZSBhZGljaW9uYWRvIGFvIGRvY2tlci1jb21wb3NlLnltbCIp
+IgogIGVjaG8gIiAgJChMICJOT1RFOiB0byByZXZlcnQsIHJlbW92ZSB0aGUgbGluZTogJFZPTF9M
+SU5FIiAiTk9UQTogcGFyYSByZXZlcnRlciwgcmVtb3ZhIGEgbGluaGE6ICRWT0xfTElORSIpIgpl
+bHNlCiAgb2sgIiQoTCAidm9sdW1lIGFscmVhZHkgcHJlc2VudCIgInZvbHVtZSBqw6EgcHJlc2Vu
+dGUiKSIKZmkKCiMgLS0tIDMpIEFkZCBbcHJvZ3JhbTppZF0gdG8gc3VwZXJ2aXNvcmQuY29uZiAo
+aWRlbXBvdGVudCkgLS0tCmlmICEgZ3JlcCAtcUYgIltwcm9ncmFtOiRJRF0iICIkU1VQRVJWSVNP
+Ul9DT05GIjsgdGhlbgogIGNwIC1hICIkU1VQRVJWSVNPUl9DT05GIiAiJFNVUEVSVklTT1JfQ09O
+Ri5iYWsuJChkYXRlICslWSVtJWQlSCVNJVMpIgogICMgRmluZCBwcmlvcml0eSBvZiBiYXNlIGFu
+ZCB1c2UgYmFzZSsxMCBmb3IgbmV3IG9uZSAob3IgbWF4KzEwKQogIGJhc2VfcHJpbz0iJChhd2sg
+LXYgYj0iJEJBU0VfSUQiICcKICAgICQwIH4gIl5cXFtwcm9ncmFtOiIgYiAiXFxdIiB7IGluYj0x
+OyBuZXh0IH0KICAgIGluYiAmJiAvXnByaW9yaXR5PS8geyBzdWIoL3ByaW9yaXR5PS8sIiIpOyBw
+cmludDsgZXhpdCB9CiAgJyAiJFNVUEVSVklTT1JfQ09ORiIpIgogIGJhc2VfcHJpbz0iJHtiYXNl
+X3ByaW86LTUwfSIKICBuZXdfcHJpbz0kKChiYXNlX3ByaW8gKyAxMCArICQoZ3JlcCAtYyAnXlxb
+cHJvZ3JhbTptdCcgIiRTVVBFUlZJU09SX0NPTkYiIHx8IGVjaG8gMCkpKQogIGNhdCA+PiAiJFNV
+UEVSVklTT1JfQ09ORiIgPDxFT0YKCltwcm9ncmFtOiRJRF0KY29tbWFuZD0vb3B0L210L2Jpbi9y
+dW4tdGVybWluYWwgJElECmVudmlyb25tZW50PURJU1BMQVk9Ijo5OSIKcHJpb3JpdHk9JG5ld19w
+cmlvCmF1dG9yZXN0YXJ0PXRydWUKc3RhcnRzZWNzPTE1CnN0YXJ0cmV0cmllcz0xMApzdG9wc2ln
+bmFsPVRFUk0Kc3RvcHdhaXRzZWNzPTYwCnN0b3Bhc2dyb3VwPXRydWUKa2lsbGFzZ3JvdXA9dHJ1
+ZQpyZWRpcmVjdF9zdGRlcnI9dHJ1ZQpzdGRvdXRfbG9nZmlsZT0vZGV2L3N0ZG91dApzdGRvdXRf
+bG9nZmlsZV9tYXhieXRlcz0wCkVPRgogIG9rICIkKEwgImFkZGVkIFtwcm9ncmFtOiRJRF0gdG8g
+c3VwZXJ2aXNvcmQuY29uZiIgImFkaWNpb25hZG8gW3Byb2dyYW06JElEXSBhbyBzdXBlcnZpc29y
+ZC5jb25mIikiCiAgZWNobyAiICAkKEwgIk5PVEU6IHRvIHJldmVydCwgcmVtb3ZlIHRoZSBbcHJv
+Z3JhbTokSURdIGJsb2NrIGZyb20gc3VwZXJ2aXNvcmQuY29uZiIgIk5PVEE6IHBhcmEgcmV2ZXJ0
+ZXIsIHJlbW92YSBvIGJsb2NvIFtwcm9ncmFtOiRJRF0gZG8gc3VwZXJ2aXNvcmQuY29uZiIpIgpl
+bHNlCiAgb2sgIiQoTCAic3VwZXJ2aXNvcmQgcHJvZ3JhbSBibG9jayBhbHJlYWR5IHByZXNlbnQi
+ICJibG9jbyBkbyBwcm9ncmFtYSBubyBzdXBlcnZpc29yZCBqw6EgcHJlc2VudGUiKSIKZmkKCiMg
+LS0tIDQpIFdpbmUgcHJlZml4IGZyb20gc2NyYXRjaCAoTkVWRVIgY29weSB3aG9sZSBwcmVmaXgp
+IC0tLQppZiBbWyAhIC1mICIkUFJFRklYX0RJUi8ubXRfcHJlZml4X3JlYWR5IiBdXTsgdGhlbgog
+IGxvZyBJTkZPICIkKEwgImNyZWF0aW5nIFdpbmUgcHJlZml4IGZyb20gc2NyYXRjaCAod2luZWJv
+b3QgLS1pbml0KSIgImNyaWFuZG8gcHJlZml4byBXaW5lIGRvIHplcm8gKHdpbmVib290IC0taW5p
+dCkiKSIKICAjIEVuc3VyZSB0aGUgZW1wdHkgZGlyIGlzIG1vdW50ZWQ7IGlmIHZvbHVtZSB3YXMg
+anVzdCBhZGRlZCB3ZSBtdXN0IHJlY3JlYXRlIGZpcnN0CiAgaWYgKCggTkVFRF9SRUNSRUFURSAp
+KTsgdGhlbgogICAgd2FybiAiJChMICJyZWNyZWF0aW5nIGNvbnRhaW5lciB0byBwaWNrIHVwIG5l
+dyB2b2x1bWUgKG5vVk5DIGRyb3BzIH4zMHMpIiAicmVjcmlhbmRvIGNvbnRhaW5lciBwYXJhIHBl
+Z2FyIG8gbm92byB2b2x1bWUgKG5vVk5DIGNhaSB+MzBzKSIpIgogICAgZGMgdXAgLWQgLS1mb3Jj
+ZS1yZWNyZWF0ZSA+L2Rldi9udWxsIDI+JjEgfHwgZGllICIkKEwgImNvbXBvc2UgdXAgLS1mb3Jj
+ZS1yZWNyZWF0ZSBmYWlsZWQiICJjb21wb3NlIHVwIC0tZm9yY2UtcmVjcmVhdGUgZmFsaG91Iiki
+CiAgICBORUVEX1JFQ1JFQVRFPTAKICAgICMgd2FpdCBmb3Igc3VwZXJ2aXNvcgogICAgZm9yIGkg
+aW4gJChzZXEgMSAzMCk7IGRvCiAgICAgIGRjIGV4ZWMgLVQgbXQgdGVzdCAtUyAvdG1wL3N1cGVy
+dmlzb3Iuc29jayA+L2Rldi9udWxsIDI+JjEgJiYgYnJlYWsKICAgICAgc2xlZXAgMgogICAgZG9u
+ZQogIGZpCgogIGRjIGV4ZWMgLVQgLWUgV0lORVBSRUZJWD0iL2hvbWUvbXQvcHJlZml4LyRJRCIg
+LWUgV0lORUFSQ0g9d2luNjQgXAogICAgLWUgV0lORURMTE9WRVJSSURFUz0ibXNjb3JlZSxtc2h0
+bWw9ZDt3aW5lbWVudWJ1aWxkZXIuZXhlPWQiIFwKICAgIG10IHRpbWVvdXQgMzAwIHdpbmVib290
+IC0taW5pdCBcCiAgICB8fCBkaWUgIiQoTCAid2luZWJvb3QgLS1pbml0IGZhaWxlZCBmb3IgJElE
+IiAid2luZWJvb3QgLS1pbml0IGZhbGhvdSBwYXJhICRJRCIpIgoKICBkYyBleGVjIC1UIC1lIFdJ
+TkVQUkVGSVg9Ii9ob21lL210L3ByZWZpeC8kSUQiIFwKICAgIG10IHRpbWVvdXQgNjAgd2luZSBy
+ZWcgYWRkICdIS0NVXFNvZnR3YXJlXFdpbmUnIC92IFZlcnNpb24gL2Qgd2luMTEgL2YgPi9kZXYv
+bnVsbCAyPiYxIHx8IHRydWUKCiAgZGMgZXhlYyAtVCAtZSBXSU5FUFJFRklYPSIvaG9tZS9tdC9w
+cmVmaXgvJElEIiBtdCB3aW5lc2VydmVyIC1rID4vZGV2L251bGwgMj4mMSB8fCB0cnVlCiAgdG91
+Y2ggIiRQUkVGSVhfRElSLy5tdF9wcmVmaXhfcmVhZHkiCiAgY2hvd24gMTAwMDoxMDAwICIkUFJF
+RklYX0RJUi8ubXRfcHJlZml4X3JlYWR5IgogIG9rICIkKEwgIldpbmUgcHJlZml4IHJlYWR5IiAi
+cHJlZml4byBXaW5lIHByb250byIpIgplbHNlCiAgb2sgIiQoTCAiV2luZSBwcmVmaXggYWxyZWFk
+eSBtYXJrZWQgcmVhZHkiICJwcmVmaXhvIFdpbmUgasOhIG1hcmNhZG8gY29tbyBwcm9udG8iKSIK
+ICBpZiAoKCBORUVEX1JFQ1JFQVRFICkpOyB0aGVuCiAgICB3YXJuICIkKEwgInJlY3JlYXRpbmcg
+Y29udGFpbmVyIChub1ZOQyBkcm9wcyB+MzBzKSIgInJlY3JpYW5kbyBjb250YWluZXIgKG5vVk5D
+IGNhaSB+MzBzKSIpIgogICAgZGMgdXAgLWQgLS1mb3JjZS1yZWNyZWF0ZSA+L2Rldi9udWxsIDI+
+JjEgfHwgZGllICIkKEwgImNvbXBvc2UgdXAgZmFpbGVkIiAiY29tcG9zZSB1cCBmYWxob3UiKSIK
+ICAgIE5FRURfUkVDUkVBVEU9MAogICAgZm9yIGkgaW4gJChzZXEgMSAzMCk7IGRvCiAgICAgIGRj
+IGV4ZWMgLVQgbXQgdGVzdCAtUyAvdG1wL3N1cGVydmlzb3Iuc29jayA+L2Rldi9udWxsIDI+JjEg
+JiYgYnJlYWsKICAgICAgc2xlZXAgMgogICAgZG9uZQogIGZpCmZpCgojIC0tLSA1KSBDb3B5IG9u
+bHkgUHJvZ3JhbSBGaWxlcy9NZXRhVHJhZGVyKiBmcm9tIGJhc2UgLS0tCmlmIFtbICEgLXMgIiRQ
+UkVGSVhfRElSLy5tdF9leGVfcGF0aCIgXV07IHRoZW4KICBsb2cgSU5GTyAiJChMICJjb3B5aW5n
+IE1ldGFUcmFkZXIgcHJvZ3JhbSBmaWxlcyBmcm9tICRCQVNFX0lEIChzdG9wIGJhc2UgZmlyc3Qp
+IiAiY29waWFuZG8gYXJxdWl2b3MgZG8gTWV0YVRyYWRlciBkZSAkQkFTRV9JRCAocGFybyBhIGJh
+c2UgYW50ZXMpIikiCiAgZGMgZXhlYyAtVCBtdCBtdC1zdiBzdG9wICIkQkFTRV9JRCIgPi9kZXYv
+bnVsbCAyPiYxIHx8IHRydWUKICBzbGVlcCAzCgogICMgTG9jYXRlIHNvdXJjZSBQcm9ncmFtIEZp
+bGVzIGZvbGRlciBvbiBob3N0CiAgc3JjX210PSIiCiAgc3JjX210PSIkKGZpbmQgIiRCQVNFX1BS
+RUZJWC9kcml2ZV9jIiAtbWF4ZGVwdGggNCAtdHlwZSBkIFwoIC1pbmFtZSAnTWV0YVRyYWRlciA1
+JyAtbyAtaW5hbWUgJ01ldGFUcmFkZXIgNCcgLW8gLWluYW1lICdNZXRhVHJhZGVyKicgXCkgXAog
+ICAgISAtcGF0aCAnKi93aW5kb3dzLyonIDI+L2Rldi9udWxsIHwgaGVhZCAtMSB8fCB0cnVlKSIK
+ICBpZiBbWyAteiAiJHNyY19tdCIgXV07IHRoZW4KICAgIGRjIGV4ZWMgLVQgbXQgbXQtc3Ygc3Rh
+cnQgIiRCQVNFX0lEIiA+L2Rldi9udWxsIDI+JjEgfHwgdHJ1ZQogICAgZGllICIkKEwgImNvdWxk
+IG5vdCBmaW5kIE1ldGFUcmFkZXIgZm9sZGVyIHVuZGVyICRCQVNFX1BSRUZJWC9kcml2ZV9jIiAi
+bsOjbyBhY2hlaSBwYXN0YSBNZXRhVHJhZGVyIGVtICRCQVNFX1BSRUZJWC9kcml2ZV9jIikiCiAg
+ZmkKCiAgIyBEZXN0aW5hdGlvbjogc2FtZSByZWxhdGl2ZSBwYXRoIHVuZGVyIG5ldyBwcmVmaXgs
+IHdpdGggYSBzdWZmaXggdG8gYXZvaWQgbXV0ZXggY29sbGlzaW9ucwogIHJlbD0iJHtzcmNfbXQj
+IiRCQVNFX1BSRUZJWC8ifSIKICBkZXN0X3BhcmVudD0iJFBSRUZJWF9ESVIvJChkaXJuYW1lICIk
+cmVsIikiCiAgYmFzZV9uYW1lPSIkKGJhc2VuYW1lICIkc3JjX210IikiCiAgZGVzdF9uYW1lPSIk
+e2Jhc2VfbmFtZX0gLSAke0lEfSIKICBkZXN0X210PSIkZGVzdF9wYXJlbnQvJGRlc3RfbmFtZSIK
+ICBta2RpciAtcCAiJGRlc3RfcGFyZW50IgoKICAjIENvcHkgdG9sZXJhdGluZyBldmFwb3JhdGlu
+ZyBmaWxlcwogICgKICAgIHNldCArZQogICAgY3AgLWEgIiRzcmNfbXQiICIkZGVzdF9tdCIgMj4v
+ZGV2L251bGwgfHwgdHJ1ZQogICAgIyBzZWNvbmQgcGFzcyBmb3IgYW55dGhpbmcgdGhhdCBhcHBl
+YXJlZAogICAgcnN5bmMgLWEgLS1pZ25vcmUtZXJyb3JzICIkc3JjX210LyIgIiRkZXN0X210LyIg
+Mj4vZGV2L251bGwgfHwgXAogICAgICBjcCAtYSAiJHNyY19tdC8uIiAiJGRlc3RfbXQvIiAyPi9k
+ZXYvbnVsbCB8fCB0cnVlCiAgKQogIGZpbmQgIiRQUkVGSVhfRElSL2RyaXZlX2MiIFwoICEgLXVp
+ZCAxMDAwIC1vICEgLWdpZCAxMDAwIFwpIC1leGVjIGNob3duIC1oIDEwMDA6MTAwMCB7fSArIDI+
+L2Rldi9udWxsIHx8IHRydWUKCiAgIyBGaW5kIHRoZSBleGUgaW5zaWRlIGRlc3QKICBleGVfbmFt
+ZT0idGVybWluYWw2NC5leGUiCiAgW1sgIiRUSVBPIiA9PSAibXQ0IiBdXSAmJiBleGVfbmFtZT0i
+dGVybWluYWwuZXhlIgogIGZvdW5kPSIkKGZpbmQgIiRkZXN0X210IiAtbWF4ZGVwdGggMyAtdHlw
+ZSBmIC1pbmFtZSAiJGV4ZV9uYW1lIiAtcHJpbnQgLXF1aXQgMj4vZGV2L251bGwgfHwgdHJ1ZSki
+CiAgaWYgW1sgLXogIiRmb3VuZCIgJiYgIiRUSVBPIiA9PSAibXQ0IiBdXTsgdGhlbgogICAgZm91
+bmQ9IiQoZmluZCAiJGRlc3RfbXQiIC1tYXhkZXB0aCAzIC10eXBlIGYgLWluYW1lICd0ZXJtaW5h
+bDY0LmV4ZScgLXByaW50IC1xdWl0IDI+L2Rldi9udWxsIHx8IHRydWUpIgogIGZpCiAgaWYgW1sg
+LXogIiRmb3VuZCIgXV07IHRoZW4KICAgIGRjIGV4ZWMgLVQgbXQgbXQtc3Ygc3RhcnQgIiRCQVNF
+X0lEIiA+L2Rldi9udWxsIDI+JjEgfHwgdHJ1ZQogICAgZGllICIkKEwgImV4ZWN1dGFibGUgbm90
+IGZvdW5kIGFmdGVyIGNvcHkgaW4gJGRlc3RfbXQiICJleGVjdXTDoXZlbCBuw6NvIGVuY29udHJh
+ZG8gYXDDs3MgY8OzcGlhIGVtICRkZXN0X210IikiCiAgZmkKCiAgIyBDb250YWluZXIgcGF0aCBm
+b3IgbWFya2VyCiAgY29udF9wYXRoPSIke2ZvdW5kLyMiJFBSRUZJWF9ESVIiL1wvaG9tZVwvbXRc
+L3ByZWZpeFwvJElEfSIKICBwcmludGYgJyVzXG4nICIkY29udF9wYXRoIiA+ICIkUFJFRklYX0RJ
+Ui8ubXRfZXhlX3BhdGgiCiAgY2hvd24gMTAwMDoxMDAwICIkUFJFRklYX0RJUi8ubXRfZXhlX3Bh
+dGgiCiAgY2htb2QgNzAwICIkUFJFRklYX0RJUiIKCiAgIyBSZXN0YXJ0IGJhc2UKICBkYyBleGVj
+IC1UIG10IG10LXN2IHN0YXJ0ICIkQkFTRV9JRCIgPi9kZXYvbnVsbCAyPiYxIHx8IHRydWUKICBv
+ayAiJChMICJwcm9ncmFtIGZpbGVzIGNvcGllZDsgbWFya2VyIOKGkiAkY29udF9wYXRoIiAiYXJx
+dWl2b3MgY29waWFkb3M7IG1hcmNhZG9yIOKGkiAkY29udF9wYXRoIikiCmVsc2UKICBvayAiJChM
+ICIubXRfZXhlX3BhdGggYWxyZWFkeSBwcmVzZW50IiAiLm10X2V4ZV9wYXRoIGrDoSBwcmVzZW50
+ZSIpIgpmaQoKZmluZCAiJFBSRUZJWF9ESVIiIFwoICEgLXVpZCAxMDAwIC1vICEgLWdpZCAxMDAw
+IFwpIC1leGVjIGNob3duIC1oIDEwMDA6MTAwMCB7fSArIDI+L2Rldi9udWxsIHx8IHRydWUKCiMg
+LS0tIDYpIFN0YXJ0IHRoZSBuZXcgcHJvZ3JhbSAtLS0KaWYgKCggTkVFRF9SRUNSRUFURSApKTsg
+dGhlbgogIHdhcm4gIiQoTCAiZmluYWwgcmVjcmVhdGUgdG8gYXBwbHkgcmVtYWluaW5nIGNoYW5n
+ZXMiICJyZWNyaWHDp8OjbyBmaW5hbCBwYXJhIGFwbGljYXIgbXVkYW7Dp2FzIHJlc3RhbnRlcyIp
+IgogIGRjIHVwIC1kIC0tZm9yY2UtcmVjcmVhdGUgPi9kZXYvbnVsbCAyPiYxIHx8IGRpZSAiJChM
+ICJjb21wb3NlIHVwIGZhaWxlZCIgImNvbXBvc2UgdXAgZmFsaG91IikiCiAgZm9yIGkgaW4gJChz
+ZXEgMSAzMCk7IGRvCiAgICBkYyBleGVjIC1UIG10IHRlc3QgLVMgL3RtcC9zdXBlcnZpc29yLnNv
+Y2sgPi9kZXYvbnVsbCAyPiYxICYmIGJyZWFrCiAgICBzbGVlcCAyCiAgZG9uZQpmaQoKZGMgZXhl
+YyAtVCBtdCBtdC1zdiByZXJlYWQgPi9kZXYvbnVsbCAyPiYxIHx8IHRydWUKZGMgZXhlYyAtVCBt
+dCBtdC1zdiB1cGRhdGUgPi9kZXYvbnVsbCAyPiYxIHx8IHRydWUKZGMgZXhlYyAtVCBtdCBtdC1z
+diBzdGFydCAiJElEIiA+L2Rldi9udWxsIDI+JjEgfHwgdHJ1ZQoKIyBXYWl0IHVwIHRvIH4zIG1p
+biBmb3IgUlVOTklORwpzdD0iIgpmb3IgaSBpbiAkKHNlcSAxIDM2KTsgZG8KICBzdD0iJChkYyBl
+eGVjIC1UIG10IG10LXN2IHN0YXR1cyAiJElEIiAyPi9kZXYvbnVsbCB8IGhlYWQgLTEgfHwgdHJ1
+ZSkiCiAgaWYgW1sgIiRzdCIgPT0gKlJVTk5JTkcqIF1dOyB0aGVuCiAgICBvayAiJChMICIkSUQg
+aXMgUlVOTklORyIgIiRJRCBlc3TDoSBSVU5OSU5HIikiCiAgICBleGl0IDAKICBmaQogIHNsZWVw
+IDUKZG9uZQoKd2FybiAiJChMICIkSUQgZGlkIG5vdCByZWFjaCBSVU5OSU5HIChsYXN0IHN0YXR1
+czogJHN0KSIgIiRJRCBuw6NvIGNoZWdvdSBhIFJVTk5JTkcgKMO6bHRpbW8gc3RhdHVzOiAkc3Qp
+IikiCmVjaG8gIiAgLS0tIHJlY2VudCBjb250YWluZXIgbG9nIC0tLSIKZGMgbG9ncyAtLXRhaWwg
+NDAgbXQgMj4mMSB8IHRhaWwgLTQwIHx8IHRydWUKZWNobyAiICAtLS0gbXQtZG9ja2VyLmxvZyAt
+LS0iCmRjIGV4ZWMgLVQgbXQgdGFpbCAtMzAgL2hvbWUvbXQvbG9ncy9tdC1kb2NrZXIubG9nIDI+
+L2Rldi9udWxsIHx8IHRydWUKZXhpdCAxCg==
 B64_terminal_add_sh
   chmod 755 "$APP_DIR/scripts/terminal-add.sh"
 
@@ -3319,41 +3511,45 @@ ICYmICQwIH4gL15cW3Byb2dyYW06LyB7IHNraXA9MCB9CiAgICAhc2tpcCB7IHByaW50IH0KICAn
 ICIkU1VQRVJWSVNPUl9DT05GIiA+ICIkU1VQRVJWSVNPUl9DT05GLnRtcCIgJiYgbXYgIiRTVVBF
 UlZJU09SX0NPTkYudG1wIiAiJFNVUEVSVklTT1JfQ09ORiIKICBsb2cgSU5GTyAiJChMICJyZW1v
 dmVkIFtwcm9ncmFtOiRJRF0gZnJvbSBzdXBlcnZpc29yZC5jb25mIiAicmVtb3ZpZG8gW3Byb2dy
-YW06JElEXSBkbyBzdXBlcnZpc29yZC5jb25mIikiCmZpCgojIDMpIFJlbW92ZSB2b2x1bWUgZnJv
-bSBkb2NrZXItY29tcG9zZS55bWwKVk9MVU1FX1JFTU9WRUQ9MAppZiBbWyAtZiAiJENPTVBPU0Vf
-RklMRSIgXV0gJiYgZ3JlcCAtcUYgIiRWT0xfTElORSIgIiRDT01QT1NFX0ZJTEUiOyB0aGVuCiAg
-Y3AgLWEgIiRDT01QT1NFX0ZJTEUiICIkQ09NUE9TRV9GSUxFLmJhay4kKGRhdGUgKyVZJW0lZCVI
-JU0lUykiCiAgZ3JlcCAtdkYgIiRWT0xfTElORSIgIiRDT01QT1NFX0ZJTEUiID4gIiRDT01QT1NF
-X0ZJTEUudG1wIiAmJiBtdiAiJENPTVBPU0VfRklMRS50bXAiICIkQ09NUE9TRV9GSUxFIgogIFZP
-TFVNRV9SRU1PVkVEPTEKICBsb2cgSU5GTyAiJChMICJyZW1vdmVkIHZvbHVtZSBmcm9tIGRvY2tl
-ci1jb21wb3NlLnltbCIgInZvbHVtZSByZW1vdmlkbyBkbyBkb2NrZXItY29tcG9zZS55bWwiKSIK
-ICBpZiAhIGRvY2tlciBjb21wb3NlIC1mICIkQ09NUE9TRV9GSUxFIiBjb25maWcgLXEgMj4vZGV2
-L251bGw7IHRoZW4KICAgIGRpZSAiJChMICJkb2NrZXItY29tcG9zZS55bWwgYmVjYW1lIGludmFs
-aWQgYWZ0ZXIgZWRpdDsgcmVzdG9yZSBmcm9tIC5iYWsiICJkb2NrZXItY29tcG9zZS55bWwgZmlj
-b3UgaW52w6FsaWRvOyByZXN0YXVyZSBvIC5iYWsiKSIKICBmaQpmaQoKIyA0KSBEZWxldGUgcHJl
-Zml4IGRhdGEKaWYgW1sgLWQgIiRQUkVGSVhfRElSIiBdXTsgdGhlbgogIHJtIC1yZiAtLW9uZS1m
-aWxlLXN5c3RlbSAtLSAiJFBSRUZJWF9ESVIiCiAgbG9nIElORk8gIiQoTCAiZGVsZXRlZCAkUFJF
-RklYX0RJUiIgImFwYWdhZG8gJFBSRUZJWF9ESVIiKSIKZmkKCiMgNSkgUmVjcmVhdGUgaWYgdm9s
-dW1lIGNoYW5nZWQgKHJlcXVpcmVkIGZvciBjb21wb3NlIHZvbHVtZSByZW1vdmFsKQppZiAoKCBW
-T0xVTUVfUkVNT1ZFRCApKTsgdGhlbgogIGxvZyBJTkZPICIkKEwgInJlY3JlYXRpbmcgY29udGFp
-bmVyICh2b2x1bWUgY2hhbmdlOyBub1ZOQyB3aWxsIGRyb3AgfjMwcykiICJyZWNyaWFuZG8gY29u
-dGFpbmVyIChtdWRhbsOnYSBkZSB2b2x1bWU7IG5vVk5DIGNhaSB+MzBzKSIpIgogIGRjIHVwIC1k
-IC0tZm9yY2UtcmVjcmVhdGUgLS1yZW1vdmUtb3JwaGFucyA+L2Rldi9udWxsIDI+JjEgfHwgZGll
-ICIkKEwgImNvbXBvc2UgdXAgZmFpbGVkIiAiY29tcG9zZSB1cCBmYWxob3UiKSIKICBzbGVlcCA1
-CmVsc2UKICBpZiBjb250YWluZXJfcnVubmluZzsgdGhlbgogICAgZGMgZXhlYyAtVCBtdCBtdC1z
-diByZXJlYWQgPi9kZXYvbnVsbCAyPiYxIHx8IHRydWUKICAgIGRjIGV4ZWMgLVQgbXQgbXQtc3Yg
-dXBkYXRlID4vZGV2L251bGwgMj4mMSB8fCB0cnVlCiAgZmkKZmkKCiMgNikgVmFsaWRhdGUgcmVt
-YWluaW5nIHRlcm1pbmFscyBzdGlsbCBSVU5OSU5HCmlmIGNvbnRhaW5lcl9ydW5uaW5nOyB0aGVu
-CiAgd2hpbGUgSUZTPSByZWFkIC1yIC1kICcnIHJlbWFpbmluZzsgZG8KICAgIHJpZD0iJHtyZW1h
-aW5pbmcjIyovcHJlZml4LX0iCiAgICBbWyAiJHJpZCIgPT0gIiRJRCIgXV0gJiYgY29udGludWUK
-ICAgIHN0PSIkKGRjIGV4ZWMgLVQgbXQgbXQtc3Ygc3RhdHVzICIkcmlkIiAyPi9kZXYvbnVsbCB8
-IGhlYWQgLTEgfHwgdHJ1ZSkiCiAgICBpZiBbWyAiJHN0IiAhPSAqUlVOTklORyogJiYgIiRzdCIg
-IT0gKlNUQVJUSU5HKiBdXTsgdGhlbgogICAgICBsb2cgV0FSTiAiJChMICIkcmlkIHN0YXR1czog
-JHN0IChleHBlY3RlZCBSVU5OSU5HKSIgIiRyaWQgc3RhdHVzOiAkc3QgKGVzcGVyYWRvIFJVTk5J
-TkcpIikiCiAgICBlbHNlCiAgICAgIGxvZyBJTkZPICIkcmlkOiBPSyIKICAgIGZpCiAgZG9uZSA8
-IDwoZmluZCAiJEFQUF9ESVIvZGF0YSIgLW1heGRlcHRoIDEgLXR5cGUgZCAtbmFtZSAncHJlZml4
-LSonIC1wcmludDAgMj4vZGV2L251bGwpCmZpCgpsb2cgSU5GTyAiJChMICJ0ZXJtaW5hbCAkSUQg
-cmVtb3ZlZCIgInRlcm1pbmFsICRJRCByZW1vdmlkbyIpIgo=
+YW06JElEXSBkbyBzdXBlcnZpc29yZC5jb25mIikiCmZpCgojIFZhbGlkYXRlIGFuIGVkaXRlZCBj
+b3B5IG9mIHRoZSBjb21wb3NlIGZpbGUgYW5kIG9ubHkgdGhlbiByZXBsYWNlIHRoZSByZWFsIG9u
+ZQphcGxpY2FyX2NvbXBvc2UoKSB7CiAgaWYgISBlbnYgLXUgVFogVk5DX1BBU1NXT1JEPXZhbGlk
+YXRpb24gZG9ja2VyIGNvbXBvc2UgLS1wcm9qZWN0LWRpcmVjdG9yeSAiJEFQUF9ESVIiIC1mICIk
+MSIgY29uZmlnIC1xOyB0aGVuCiAgICBybSAtZiAiJDEiCiAgICBkaWUgIiQoTCAiZWRpdGVkIGRv
+Y2tlci1jb21wb3NlLnltbCBpcyBpbnZhbGlkOyB0aGUgb3JpZ2luYWwgd2FzIGtlcHQiICJvIGRv
+Y2tlci1jb21wb3NlLnltbCBlZGl0YWRvIMOpIGludsOhbGlkbzsgbyBvcmlnaW5hbCBmb2kgbWFu
+dGlkbyIpIgogIGZpCiAgY2F0ICIkMSIgPiAiJENPTVBPU0VfRklMRSIKICBybSAtZiAiJDEiCn0K
+CiMgMykgUmVtb3ZlIHZvbHVtZSBmcm9tIGRvY2tlci1jb21wb3NlLnltbApWT0xVTUVfUkVNT1ZF
+RD0wCmlmIFtbIC1mICIkQ09NUE9TRV9GSUxFIiBdXSAmJiBncmVwIC1xRiAiJFZPTF9MSU5FIiAi
+JENPTVBPU0VfRklMRSI7IHRoZW4KICBjcCAtYSAiJENPTVBPU0VfRklMRSIgIiRDT01QT1NFX0ZJ
+TEUuYmFrLiQoZGF0ZSArJVklbSVkJUglTSVTKSIKICBncmVwIC12RiAiJFZPTF9MSU5FIiAiJENP
+TVBPU0VfRklMRSIgPiAiJENPTVBPU0VfRklMRS50bXAiCiAgYXBsaWNhcl9jb21wb3NlICIkQ09N
+UE9TRV9GSUxFLnRtcCIKICBWT0xVTUVfUkVNT1ZFRD0xCiAgbG9nIElORk8gIiQoTCAicmVtb3Zl
+ZCB2b2x1bWUgZnJvbSBkb2NrZXItY29tcG9zZS55bWwiICJ2b2x1bWUgcmVtb3ZpZG8gZG8gZG9j
+a2VyLWNvbXBvc2UueW1sIikiCmZpCgojIDQpIERlbGV0ZSBwcmVmaXggZGF0YQppZiBbWyAtZCAi
+JFBSRUZJWF9ESVIiIF1dOyB0aGVuCiAgcm0gLXJmIC0tb25lLWZpbGUtc3lzdGVtIC0tICIkUFJF
+RklYX0RJUiIKICBsb2cgSU5GTyAiJChMICJkZWxldGVkICRQUkVGSVhfRElSIiAiYXBhZ2FkbyAk
+UFJFRklYX0RJUiIpIgpmaQoKIyA1KSBSZWNyZWF0ZSBpZiB2b2x1bWUgY2hhbmdlZCAocmVxdWly
+ZWQgZm9yIGNvbXBvc2Ugdm9sdW1lIHJlbW92YWwpCmlmICgoIFZPTFVNRV9SRU1PVkVEICkpOyB0
+aGVuCiAgbG9nIElORk8gIiQoTCAicmVjcmVhdGluZyBjb250YWluZXIgKHZvbHVtZSBjaGFuZ2U7
+IG5vVk5DIHdpbGwgZHJvcCB+MzBzKSIgInJlY3JpYW5kbyBjb250YWluZXIgKG11ZGFuw6dhIGRl
+IHZvbHVtZTsgbm9WTkMgY2FpIH4zMHMpIikiCiAgZGMgdXAgLWQgLS1mb3JjZS1yZWNyZWF0ZSAt
+LXJlbW92ZS1vcnBoYW5zID4vZGV2L251bGwgMj4mMSB8fCBkaWUgIiQoTCAiY29tcG9zZSB1cCBm
+YWlsZWQiICJjb21wb3NlIHVwIGZhbGhvdSIpIgogIHNsZWVwIDUKZWxzZQogIGlmIGNvbnRhaW5l
+cl9ydW5uaW5nOyB0aGVuCiAgICBkYyBleGVjIC1UIG10IG10LXN2IHJlcmVhZCA+L2Rldi9udWxs
+IDI+JjEgfHwgdHJ1ZQogICAgZGMgZXhlYyAtVCBtdCBtdC1zdiB1cGRhdGUgPi9kZXYvbnVsbCAy
+PiYxIHx8IHRydWUKICBmaQpmaQoKIyA2KSBWYWxpZGF0ZSByZW1haW5pbmcgdGVybWluYWxzIHN0
+aWxsIFJVTk5JTkcKaWYgY29udGFpbmVyX3J1bm5pbmc7IHRoZW4KICB3aGlsZSBJRlM9IHJlYWQg
+LXIgLWQgJycgcmVtYWluaW5nOyBkbwogICAgcmlkPSIke3JlbWFpbmluZyMjKi9wcmVmaXgtfSIK
+ICAgIFtbICIkcmlkIiA9PSAiJElEIiBdXSAmJiBjb250aW51ZQogICAgc3Q9IiQoZGMgZXhlYyAt
+VCBtdCBtdC1zdiBzdGF0dXMgIiRyaWQiIDI+L2Rldi9udWxsIHwgaGVhZCAtMSB8fCB0cnVlKSIK
+ICAgIGlmIFtbICIkc3QiICE9ICpSVU5OSU5HKiAmJiAiJHN0IiAhPSAqU1RBUlRJTkcqIF1dOyB0
+aGVuCiAgICAgIGxvZyBXQVJOICIkKEwgIiRyaWQgc3RhdHVzOiAkc3QgKGV4cGVjdGVkIFJVTk5J
+TkcpIiAiJHJpZCBzdGF0dXM6ICRzdCAoZXNwZXJhZG8gUlVOTklORykiKSIKICAgIGVsc2UKICAg
+ICAgbG9nIElORk8gIiRyaWQ6IE9LIgogICAgZmkKICBkb25lIDwgPChmaW5kICIkQVBQX0RJUi9k
+YXRhIiAtbWF4ZGVwdGggMSAtdHlwZSBkIC1uYW1lICdwcmVmaXgtKicgLXByaW50MCAyPi9kZXYv
+bnVsbCkKZmkKCmxvZyBJTkZPICIkKEwgInRlcm1pbmFsICRJRCByZW1vdmVkIiAidGVybWluYWwg
+JElEIHJlbW92aWRvIikiCg==
 B64_terminal_remove_sh
   chmod 755 "$APP_DIR/scripts/terminal-remove.sh"
 
@@ -3589,16 +3785,17 @@ VEVbQF19IjsgZG8KICBpZiBbWyAtZiAiJGYiIF1dOyB0aGVuCiAgICBpZiBjb21tYW5kIC12IHJ1
 bnVzZXIgPi9kZXYvbnVsbCAyPiYxOyB0aGVuCiAgICAgIHJ1bnVzZXIgLXUgJyMxMDAwJyAtLSBy
 bSAtZiAtLSAiJGYiIDI+L2Rldi9udWxsIHx8IHJtIC1mIC0tICIkZiIKICAgIGVsc2UKICAgICAg
 cm0gLWYgLS0gIiRmIgogICAgZmkKICAgIGxvZyBJTkZPICJkZWxldGVkICQoYmFzZW5hbWUgIiRm
-IikiCiAgZmkKZG9uZQoKY2hvd24gLVIgMTAwMDoxMDAwICIkUFJFRklYX0RJUiIgMj4vZGV2L251
-bGwgfHwgdHJ1ZQoKIyBSZXN0YXJ0CmlmIGNvbnRhaW5lcl9ydW5uaW5nOyB0aGVuCiAgZGMgZXhl
-YyAtVCBtdCBtdC1zdiBzdGFydCAiJElEIiA+L2Rldi9udWxsIDI+JjEgfHwgdHJ1ZQogIHNsZWVw
-IDIKICBzdD0iJChkYyBleGVjIC1UIG10IG10LXN2IHN0YXR1cyAiJElEIiAyPi9kZXYvbnVsbCB8
-IGhlYWQgLTEgfHwgdHJ1ZSkiCiAgaWYgW1sgIiRzdCIgPT0gKlJVTk5JTkcqIHx8ICIkc3QiID09
-ICpTVEFSVElORyogXV07IHRoZW4KICAgIGxvZyBJTkZPICIkKEwgIiRJRCBpcyBiYWNrOiAkc3Qi
-ICIkSUQgdm9sdG91OiAkc3QiKSIKICBlbHNlCiAgICBsb2cgV0FSTiAiJChMICIkSUQgc3RhdHVz
-IGFmdGVyIHJlc3RhcnQ6ICRzdCIgIiRJRCBzdGF0dXMgYXDDs3MgcmVzdGFydDogJHN0IikiCiAg
-ZmkKZmkKCmxvZyBJTkZPICIkKEwgImNsZWFuIGZpbmlzaGVkICgkeyNUT19ERUxFVEVbQF19IGZp
-bGVzKSIgImxpbXBlemEgY29uY2x1w61kYSAoJHsjVE9fREVMRVRFW0BdfSBhcnF1aXZvcykiKSIK
+IikiCiAgZmkKZG9uZQoKZmluZCAiJFBSRUZJWF9ESVIiIFwoICEgLXVpZCAxMDAwIC1vICEgLWdp
+ZCAxMDAwIFwpIC1leGVjIGNob3duIC1oIDEwMDA6MTAwMCB7fSArIDI+L2Rldi9udWxsIHx8IHRy
+dWUKCiMgUmVzdGFydAppZiBjb250YWluZXJfcnVubmluZzsgdGhlbgogIGRjIGV4ZWMgLVQgbXQg
+bXQtc3Ygc3RhcnQgIiRJRCIgPi9kZXYvbnVsbCAyPiYxIHx8IHRydWUKICBzbGVlcCAyCiAgc3Q9
+IiQoZGMgZXhlYyAtVCBtdCBtdC1zdiBzdGF0dXMgIiRJRCIgMj4vZGV2L251bGwgfCBoZWFkIC0x
+IHx8IHRydWUpIgogIGlmIFtbICIkc3QiID09ICpSVU5OSU5HKiB8fCAiJHN0IiA9PSAqU1RBUlRJ
+TkcqIF1dOyB0aGVuCiAgICBsb2cgSU5GTyAiJChMICIkSUQgaXMgYmFjazogJHN0IiAiJElEIHZv
+bHRvdTogJHN0IikiCiAgZWxzZQogICAgbG9nIFdBUk4gIiQoTCAiJElEIHN0YXR1cyBhZnRlciBy
+ZXN0YXJ0OiAkc3QiICIkSUQgc3RhdHVzIGFww7NzIHJlc3RhcnQ6ICRzdCIpIgogIGZpCmZpCgps
+b2cgSU5GTyAiJChMICJjbGVhbiBmaW5pc2hlZCAoJHsjVE9fREVMRVRFW0BdfSBmaWxlcykiICJs
+aW1wZXphIGNvbmNsdcOtZGEgKCR7I1RPX0RFTEVURVtAXX0gYXJxdWl2b3MpIikiCg==
 B64_terminal_clean_sh
   chmod 755 "$APP_DIR/scripts/terminal-clean.sh"
 
@@ -3629,6 +3826,7 @@ menu() {
     rule
     painel
     rule
+    avisar_migracao
     echo "  ${C_DIM}$(T "Bots" "Robôs"): $ROBOS_DIR${C_RESET}"
     echo "  ${C_DIM}Backups: $BACKUP_DIR${C_RESET}"
     echo
@@ -3669,6 +3867,7 @@ main() {
     case "$1" in
       --lang)   lang_arg="${2:-}"; shift 2 2>/dev/null || shift ;;
       --lang=*) lang_arg="${1#--lang=}"; shift ;;
+      --show-password) SHOW_PASSWORD=1; shift ;;
       *)        rest+=("$1"); shift ;;
     esac
   done
@@ -3691,6 +3890,7 @@ main() {
   # keeps the "mt-menu" shortcut always on the latest version of this script
   [[ -d "$APP_DIR/scripts" ]] && instalar_atalho
   criar_estrutura_robos
+  [[ "$cmd" == "menu" ]] || avisar_migracao
   case "$cmd" in
     menu)                 menu ;;
     guiada|guided)        etapa_guiada ;;
