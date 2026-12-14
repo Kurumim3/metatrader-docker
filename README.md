@@ -1,13 +1,13 @@
 # MetaTrader 4/5 in Docker with noVNC
 
-Run MetaTrader 4 (MT4) and MetaTrader 5 (MT5) on an Ubuntu/Debian VPS without a full desktop environment. Docker, Wine and noVNC provide a lightweight browser-based desktop.
+Run **multiple MetaTrader 4 (MT4) and MetaTrader 5 (MT5) terminals** on the same Ubuntu/Debian VPS, without a full desktop environment. Docker, Wine and noVNC provide a lightweight browser-based desktop.
 
 > **Disclaimer:** This independent project is not affiliated with MetaQuotes or any broker. Automated trading involves financial risk. Test with a demo account before using real funds.
 
 ## Features
 
-- **MT4 and MT5:** Install either terminal or both, in English or Portuguese.
-- **Multiple terminals:** Add extra MT4/MT5 instances, then list, clean or remove them.
+- **Multiple MT4 and MT5 terminals:** Run several of each side by side, for example one per account or broker, limited by the VPS resources.
+- **MT4 and MT5:** Install either one or both. The menu is available in English or Portuguese.
 - **Bot deployment:** Choose which terminals receive your EAs, indicators and `.set` files.
 - **Automatic start:** Installed terminals start again after a reboot or container restart.
 - **Automatic sizing:** Swap and container limits are calculated from the VPS memory and disk.
@@ -105,9 +105,29 @@ Use menu option `2`. When installing both MT4 and MT5, MT4 is kept stopped while
 
 The script uses the official MetaQuotes installers unless a local installer is found in `$APP_DIR/data/installers/`, such as one from your broker.
 
-### Extra terminals
+### Multiple MT4 and MT5 terminals
 
-An extra terminal (`mt5b`, `mt4b`, ...) is a copy of the default MT4 or MT5, which must already be installed.
+You can run several MT4 and MT5 terminals at the same time, each in its own Wine prefix. All of them appear in the same noVNC desktop.
+
+1. Install the default MT4 and/or MT5: menu `2 → 1`.
+2. Add another terminal: menu `2 → 2`, choose MT4 or MT5, and press Enter for an automatic ID.
+3. Repeat step 2 for each new terminal.
+4. Log into the account in each one through noVNC.
+
+Or from the command line:
+
+```bash
+sudo mt-menu terminal-add mt5          # automatic ID, e.g. mt5b
+sudo mt-menu terminal-add mt4 mt4x     # custom ID
+sudo mt-menu terminal-list
+sudo mt-menu terminal-remove mt5b
+```
+
+There is no fixed limit, but each terminal uses memory (the script estimates about 350 MB each). On a 1 GB VPS, more than one terminal relies heavily on swap; use 2 GB or more for three or more. The container memory limit depends on the VPS size, not on the number of terminals.
+
+Keep in mind:
+
+- An extra terminal is a copy of the default MT4 or MT5, which must already be installed.
 
 - The copy can include the account, EAs and settings of the original. **Check the account and automated trading in the new terminal**, to avoid running the same strategy twice.
 - IDs are generated automatically. A custom ID is `mt4` or `mt5` followed by up to 3 lowercase letters or digits.
